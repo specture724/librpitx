@@ -2,7 +2,7 @@ CFLAGS ?= -Wall -O3 -Wno-unused-variable
 CFLAGS += -std=c++11 -fPIC
 CXXFLAGS ?= -std=c++11 -Wall -O3 -Wno-unused-variable -I /opt/vc/include 
 CXXFLAGS += -std=c++11 -Wall -O3 -Wno-unused-variable -fPIC
-LDFLAGS ?= -lm -lrt -lpthread -L/opt/vc/lib -lbcm_host
+LDFLAGS ?= -lm -lrt -lpthread  
 LDFLAGS += -fPIC
 CXX ?= c++
 CC ?= cc

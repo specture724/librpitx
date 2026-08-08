@@ -9,13 +9,14 @@ class gpio
 {
 	public:
   bool pi_is_2711=false;	
+  bool pi_is_rp1=false;
   uint64_t XOSC_FREQUENCY=19200000; 
   public:
 	volatile uint32_t *gpioreg = NULL;
 	uint32_t gpiolen;
-	gpio(uint32_t base, uint32_t len);
+	gpio(uint64_t base, uint32_t len);
 	~gpio();
-	uint32_t GetPeripheralBase();
+	uint64_t GetPeripheralBase();
 };
 
 #define DMA_BASE (0x00007000)
@@ -102,6 +103,47 @@ class generalgpio : public gpio
 
 #define CLK_BASE (0x00101000)
 #define CLK_LEN 0x1660
+
+// RP1 (Raspberry Pi 5) clock manager and GPIO registers, offsets from RP1 base
+#define RP1_CLOCK_BASE (0x00018000)
+#define RP1_CLOCK_LEN 0x10200
+#define RP1_GPCLK_OE_CTRL (0x000 / 4)
+#define RP1_GP0_CTRL (0x174 / 4)
+#define RP1_GP0_DIV_INT (0x178 / 4)
+#define RP1_GP0_DIV_FRAC (0x17c / 4)
+#define RP1_CLK_CTRL_ENABLE (1 << 11)
+#define RP1_CLK_CTRL_AUXSRC_SHIFT 5
+#define RP1_CLK_CTRL_AUXSRC_MASK (0x1f << RP1_CLK_CTRL_AUXSRC_SHIFT)
+#define RP1_CLK_GP0_SRC_PLL_SYS (6 << RP1_CLK_CTRL_AUXSRC_SHIFT)
+#define RP1_GPIO0_BASE (0x000D0000)
+#define RP1_GPIO0_LEN 0x80
+#define RP1_GPIO_CTRL_OFFSET 0x4
+#define RP1_GPIO_CTRL_FUNCSEL_MASK 0x1f
+#define RP1_GPIO_CTRL_OUTOVER_MASK 0x3000
+#define RP1_GPIO_CTRL_OEOVER_MASK 0xc000
+#define RP1_GPIO_CTRL_FUNCSEL_ALT0 0x00 // GPIO4 = gpclk0
+#define RP1_GPIO_CTRL_FUNCSEL_GPIO 0x05
+// PLL_SYS (offsets from RP1 clock manager base)
+#define RP1_PLL_SYS_CS (0x08000 / 4)
+#define RP1_PLL_SYS_FBDIV_INT (0x08008 / 4)
+#define RP1_PLL_SYS_FBDIV_FRAC (0x0800c / 4)
+#define RP1_PLL_SYS_PRIM (0x08010 / 4)
+#define RP1_PLL_CS_REFDIV_MASK 0xf
+#define RP1_PLL_PRIM_DIV1_SHIFT 16
+#define RP1_PLL_PRIM_DIV2_SHIFT 12
+// RP1 on-chip frequency counter (FC0)
+#define RP1_FC0_REF_KHZ (0x0021c / 4)
+#define RP1_FC0_MIN_KHZ (0x00220 / 4)
+#define RP1_FC0_MAX_KHZ (0x00224 / 4)
+#define RP1_FC0_DELAY (0x00228 / 4)
+#define RP1_FC0_INTERVAL (0x0022c / 4)
+#define RP1_FC0_SRC (0x00230 / 4)
+#define RP1_FC0_STATUS (0x00234 / 4)
+#define RP1_FC0_RESULT (0x00238 / 4)
+#define RP1_FC0_STATUS_DONE (1 << 4)
+#define RP1_FC0_STATUS_RUNNING (1 << 8)
+#define RP1_FC0_GP0_SRC 1
+#define RP1_FC0_RESULT_FRAC_SHIFT 5
 
 #define CORECLK_CNTL (0x08 / 4)
 #define CORECLK_DIV (0x0c / 4)
@@ -299,11 +341,13 @@ class clkgpio : public gpio
 	int ComputeBestLO(uint64_t Frequency, int Bandwidth);
 	int SetMasterMultFrac(uint32_t Mult, uint32_t Frac);
 	uint32_t GetMasterFrac(double Frequency);
+	int SetRP1Frequency(double Frequency);
 	void enableclk(int gpio);
 	void disableclk(int gpio);
 	void Setppm(double ppm);
 	void SetppmFromNTP();
 	void SetPLLMasterLoop(int Ki, int Kp, int Ka);
+	volatile uint32_t *rp1_gpioreg = NULL;
 };
 
 //************************************ PWM GPIO ***************************************

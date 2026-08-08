@@ -1,5 +1,6 @@
 #include "stdint.h"
 #include <cstdio>
+#include <unistd.h>
 
 static unsigned get_dt_ranges(const char *filename, unsigned offset)
 {
@@ -16,8 +17,13 @@ static unsigned get_dt_ranges(const char *filename, unsigned offset)
    return address;
 }
 
-unsigned bcm_host_get_peripheral_address(void)
+uint64_t bcm_host_get_peripheral_address(void)
 {
+   // Raspberry Pi 5: the RP1 I/O controller is at 0x1F00000000 and is not
+   // described by a plain /proc/device-tree/soc node.
+   if (access("/proc/device-tree/axi/pcie@1000120000/rp1", R_OK) == 0)
+      return 0x1F00000000ULL;
+
    unsigned address = get_dt_ranges("/proc/device-tree/soc/ranges", 4);
    if (address == 0)
       address = get_dt_ranges("/proc/device-tree/soc/ranges", 8);

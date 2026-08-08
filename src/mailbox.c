@@ -42,10 +42,10 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "util.h"
 
 
-void *mapmem(unsigned base, unsigned size)
+void *mapmem(uint64_t base, unsigned size)
 {
    int mem_fd;
-   unsigned offset = base % PAGE_SIZE;
+   uint64_t offset = base % PAGE_SIZE;
    base = base - offset;
    /* open /dev/mem */
    if ((mem_fd = open("/dev/mem", O_RDWR|O_SYNC) ) < 0) {
@@ -58,7 +58,7 @@ void *mapmem(unsigned base, unsigned size)
       PROT_READ|PROT_WRITE,
       MAP_SHARED/*|MAP_FIXED*/,
       mem_fd,
-      base);
+      (off_t)base);
 #ifdef DEBUG
    dbg_printf(1,"base=0x%x, mem=%p\n", base, mem);
 #endif

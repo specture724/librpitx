@@ -35,7 +35,7 @@ dma::dma(int Channel,uint32_t CBSize,uint32_t UserMemSize) // Fixme! Need to che
 { 
 	
 	//Channel DMA is now hardcoded according to Raspi Model (DMA 7 for Pi4, DMA 14 for others)
-	uint32_t BCM2708_PERI_BASE =bcm_host_get_peripheral_address();
+	uint64_t BCM2708_PERI_BASE =bcm_host_get_peripheral_address();
 	
 	channel=Channel;
 	if(BCM2708_PERI_BASE==0xFE000000)

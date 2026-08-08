@@ -28,7 +28,50 @@ extern "C" {
 #include "util.h"
 #include "rpi.h"
 
-gpio::gpio(uint32_t base, uint32_t len)
+static bool system_is_rp1(void)
+{
+	return bcm_host_get_peripheral_address() == 0x1F00000000ULL;
+}
+
+// RP1 sits behind PCIe on the Pi 5. If the link is in L1 (ASPM) power
+// management, accesses to RP1 registers can return garbage or be dropped.
+// The kernel pinctrl driver solves this by issuing pipelined writes to the
+// RC Slot Control register (a BCM2712 peripheral-bus fence) before each RP1
+// access; replicate that here.
+static volatile uint32_t *rp1_rc_base = NULL;
+static bool rp1_rc_mapped = false;
+
+static void rp1_pace(void)
+{
+	if (!rp1_rc_base)
+		return;
+	for (int i = 0; i < 6; i++)
+		rp1_rc_base[0xc0 / 4] = 0;
+}
+
+static void rp1_map_rc(void)
+{
+	if (!rp1_rc_mapped)
+	{
+		// BCM2712 PCIe root complex config space (fixed AXI address)
+		rp1_rc_base = (uint32_t *)mapmem(0x1000120000ULL, 0x1000);
+		rp1_rc_mapped = true;
+	}
+}
+
+static void rp1_reg_write(volatile uint32_t *regs, uint32_t idx, uint32_t val)
+{
+	rp1_pace();
+	regs[idx] = val;
+}
+
+static uint32_t rp1_reg_read(volatile uint32_t *regs, uint32_t idx)
+{
+	rp1_pace();
+	return regs[idx];
+}
+
+gpio::gpio(uint64_t base, uint32_t len)
 {
 
 	
@@ -90,16 +133,22 @@ uint32_t get_hwbase(void)
     return ret;
 }
 
-uint32_t gpio::GetPeripheralBase()
+uint64_t gpio::GetPeripheralBase()
 {
 	RASPBERRY_PI_INFO_T info;
-	uint32_t BCM2708_PERI_BASE =bcm_host_get_peripheral_address();
-	dbg_printf(1,"Peri Base = %x SDRAM %x\n",/*get_hwbase()*/bcm_host_get_peripheral_address(),bcm_host_get_sdram_address());
+	uint64_t BCM2708_PERI_BASE =bcm_host_get_peripheral_address();
+	dbg_printf(1,"Peri Base = %llx SDRAM %x\n",(unsigned long long)bcm_host_get_peripheral_address(),bcm_host_get_sdram_address());
 	if(BCM2708_PERI_BASE==0xFE000000) // Fixme , could be inspect without this hardcoded value
 	{
                dbg_printf(0,"RPi4 GPIO detected\n");
 		pi_is_2711=true;  //Rpi4
 		XOSC_FREQUENCY=54000000;
+	}
+	if(BCM2708_PERI_BASE==0x1F00000000ULL)
+	{
+		dbg_printf(0,"RPi5 RP1 GPIO detected\n");
+		pi_is_rp1=true;
+		XOSC_FREQUENCY=50000000; // RP1 crystal
 	}
 	if(BCM2708_PERI_BASE==0)
 	{
@@ -120,15 +169,33 @@ dmagpio::dmagpio() : gpio( DMA_BASE, DMA_LEN)
 }
 
 // ***************** CLK Registers *****************************************
-clkgpio::clkgpio() : gpio(CLK_BASE, CLK_LEN)
+clkgpio::clkgpio() : gpio(system_is_rp1() ? RP1_CLOCK_BASE : CLK_BASE,
+			  system_is_rp1() ? RP1_CLOCK_LEN : CLK_LEN)
 {
 	SetppmFromNTP();
+	if (pi_is_rp1)
+	{
+		// RP1: also map the GPIO0 bank for clock pin muxing
+		rp1_map_rc();
+		rp1_gpioreg = (uint32_t *)mapmem(0x1F00000000ULL + RP1_GPIO0_BASE, RP1_GPIO0_LEN);
+	}
 	padgpio level;
 	level.setlevel(7); //MAX Power 
 }
 
 clkgpio::~clkgpio()
 {
+	if (pi_is_rp1)
+	{
+		// Stop GP0 and its output enable
+		rp1_reg_write(gpioreg, RP1_GP0_CTRL,
+			      rp1_reg_read(gpioreg, RP1_GP0_CTRL) & ~RP1_CLK_CTRL_ENABLE);
+		rp1_reg_write(gpioreg, RP1_GPCLK_OE_CTRL,
+			      rp1_reg_read(gpioreg, RP1_GPCLK_OE_CTRL) & ~1);
+		if (rp1_gpioreg)
+			unmapmem((void*)rp1_gpioreg, RP1_GPIO0_LEN);
+		return;
+	}
 	gpioreg[GPCLK_CNTL] = 0x5A000000 | (Mash << 9) | pllnumber | (0 << 4); //4 is START CLK
 	//gpioreg[GPCLK_CNTL_2] = 0x5A000000 | (Mash << 9) | pllnumber | (0 << 4); //4 is START CLK
 	usleep(100);
@@ -212,6 +279,11 @@ int clkgpio::SetMasterMultFrac(uint32_t Mult, uint32_t Frac)
 
 int clkgpio::SetFrequency(double Frequency)
 {
+	if (pi_is_rp1)
+	{
+		SetRP1Frequency(Frequency);
+		return 0;
+	}
 	if (ModulateFromMasterPLL)
 	{
 
@@ -256,6 +328,48 @@ int clkgpio::SetFrequency(double Frequency)
 		SetClkDivFrac(FreqDivider, FreqFractionnal);
 	}
 
+	return 0;
+}
+
+int clkgpio::SetRP1Frequency(double Frequency)
+{
+	// RP1 (Pi 5): GP0 output clock driven from PLL_SYS (typically 200 MHz).
+	// PLL registers are not readable from userspace on this kernel, so take
+	// the rate from debugfs (authoritative) and fall back to the default.
+	double master = 200000000.0;
+	FILE *fp = fopen("/sys/kernel/debug/clk/pll_sys/clk_rate", "r");
+	if (fp)
+	{
+		double rate = 0;
+		if (fscanf(fp, "%lf", &rate) == 1 && rate > 0)
+			master = rate;
+		fclose(fp);
+	}
+
+	double Freqresult = master / (double)(CentralFrequency + Frequency);
+	uint32_t Div = (uint32_t)Freqresult;
+	uint32_t Frac = (uint32_t)(65536.0 * (Freqresult - (double)Div));
+	if (Div == 0)
+		Div = 1;
+
+	dbg_printf(1, "RP1 GP0 master=%f Hz target=%f Hz div=%u frac=%u\n",
+		   master, (double)(CentralFrequency + Frequency), Div, Frac);
+
+	// Stop the clock, select PLL_SYS as source, program the 16.16 divider,
+	// then start it and enable the GP0 output.
+	rp1_reg_write(gpioreg, RP1_GP0_CTRL,
+		      rp1_reg_read(gpioreg, RP1_GP0_CTRL) & ~RP1_CLK_CTRL_ENABLE);
+	usleep(100);
+	rp1_reg_write(gpioreg, RP1_GP0_CTRL,
+		      (rp1_reg_read(gpioreg, RP1_GP0_CTRL) & ~RP1_CLK_CTRL_AUXSRC_MASK) | RP1_CLK_GP0_SRC_PLL_SYS);
+	rp1_reg_write(gpioreg, RP1_GP0_DIV_INT, Div);
+	rp1_reg_write(gpioreg, RP1_GP0_DIV_FRAC, Frac << 16);
+	usleep(100);
+	rp1_reg_write(gpioreg, RP1_GP0_CTRL,
+		      rp1_reg_read(gpioreg, RP1_GP0_CTRL) | RP1_CLK_CTRL_ENABLE);
+	usleep(100);
+	rp1_reg_write(gpioreg, RP1_GPCLK_OE_CTRL,
+		      rp1_reg_read(gpioreg, RP1_GPCLK_OE_CTRL) | 1);
 	return 0;
 }
 
@@ -406,6 +520,11 @@ double clkgpio::GetRealFrequency(double Frequency)
 int clkgpio::SetCenterFrequency(uint64_t Frequency, int Bandwidth)
 {
 	CentralFrequency = Frequency;
+	if (pi_is_rp1)
+	{
+		SetRP1Frequency(0);
+		return 0;
+	}
 	if (ModulateFromMasterPLL)
 	{
 		//Choose best PLLDiv and Div
@@ -512,6 +631,12 @@ void clkgpio::SetPhase(bool inversed)
 //Should inspect https://github.com/raspberrypi/linux/blob/ffd7bf4085b09447e5db96edd74e524f118ca3fe/drivers/clk/bcm/clk-bcm2835.c#L695
 void clkgpio::SetAdvancedPllMode(bool Advanced)
 {
+	if (pi_is_rp1)
+	{
+		// RP1 has no PLLC master path; divider mode only.
+		ModulateFromMasterPLL = false;
+		return;
+	}
 	ModulateFromMasterPLL = Advanced;
 	if (ModulateFromMasterPLL)
 	{
@@ -673,6 +798,29 @@ void clkgpio::print_clock_tree(void)
 
 void clkgpio::enableclk(int gpio)
 {
+	if (pi_is_rp1)
+	{
+		switch (gpio)
+		{
+		case 4: // gpclk0
+		case 5: // gpclk1
+		case 6: // gpclk2
+		{
+			// RP1 GPIO CTRL registers are 8 bytes apart (per-pin pair)
+			int idx = (RP1_GPIO_CTRL_OFFSET + gpio * 8) / 4;
+			uint32_t ctrl = rp1_reg_read(rp1_gpioreg, idx);
+			ctrl &= ~(RP1_GPIO_CTRL_FUNCSEL_MASK | RP1_GPIO_CTRL_OUTOVER_MASK | RP1_GPIO_CTRL_OEOVER_MASK);
+			ctrl |= RP1_GPIO_CTRL_FUNCSEL_ALT0; // func0 = gpclk0/1/2
+			rp1_reg_write(rp1_gpioreg, idx, ctrl);
+			break;
+		}
+		default:
+			dbg_printf(1, "RP1: gpio %d has no gpclk output (available 4,5,6)\n", gpio);
+			break;
+		}
+		usleep(100);
+		return;
+	}
 	switch (gpio)
 	{
 	case 4:
@@ -700,6 +848,24 @@ void clkgpio::enableclk(int gpio)
 
 void clkgpio::disableclk(int gpio)
 {
+	if (pi_is_rp1)
+	{
+		if (gpio >= 4 && gpio <= 6 && rp1_gpioreg)
+		{
+			// RP1 GPIO CTRL registers are 8 bytes apart (per-pin pair)
+			int idx = (RP1_GPIO_CTRL_OFFSET + gpio * 8) / 4;
+			rp1_reg_write(rp1_gpioreg, idx,
+				      (rp1_reg_read(rp1_gpioreg, idx) & ~RP1_GPIO_CTRL_FUNCSEL_MASK) | RP1_GPIO_CTRL_FUNCSEL_GPIO);
+		}
+		if (gpio == 4)
+		{
+			rp1_reg_write(gpioreg, RP1_GP0_CTRL,
+				      rp1_reg_read(gpioreg, RP1_GP0_CTRL) & ~RP1_CLK_CTRL_ENABLE);
+			rp1_reg_write(gpioreg, RP1_GPCLK_OE_CTRL,
+				      rp1_reg_read(gpioreg, RP1_GPCLK_OE_CTRL) & ~1);
+		}
+		return;
+	}
 	gengpio.setmode(gpio, fsel_input);
 }
 
@@ -759,6 +925,8 @@ int generalgpio::setmode(uint32_t gpio, uint32_t mode)
 
 int generalgpio::setpulloff(uint32_t gpio)
 {
+	if (pi_is_rp1)
+		return 0; // RP1 GPIO pulls are managed by the firmware
 	if(!pi_is_2711)
 	{
 		gpioreg[GPPUD]=0;
@@ -1029,6 +1197,8 @@ padgpio::~padgpio()
 
 int padgpio::setlevel(int level)
 {
+	if (pi_is_rp1)
+		return 0; // RP1 pad drive strength is managed by the firmware
 	gpioreg[PADS_GPIO_0]=(0x5a<<24) | (level&0x7) | (0<<4) | (0<<3);
 	return 0;	
 }
