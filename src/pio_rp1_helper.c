@@ -46,6 +46,26 @@ typedef _Bool bool;
 
 static uint16_t prog[RP1_PIO_INSTRUCTION_COUNT];
 
+/* Keep the RP1 PCIe link in L0 while transmitting: with ASPM L1 enabled
+ * the link idles into L1 and MMIO reads stall for ~20 ms each, which
+ * wrecks any live-level verification. The pcie_aspm policy can be
+ * switched at runtime and is fully reversible (echo powersave). */
+static void force_aspm_performance(void)
+{
+	FILE *f = fopen("/sys/module/pcie_aspm/parameters/policy", "w");
+	if (!f) {
+		fprintf(stderr, "pio_rp1: cannot set pcie_aspm policy: %s\n",
+			strerror(errno));
+		return;
+	}
+	if (fputs("performance", f) == EOF)
+		fprintf(stderr, "pio_rp1: failed to set pcie_aspm policy\n");
+	else
+		fprintf(stderr, "pio_rp1: forced PCIe ASPM to performance "
+			"(RP1 link stays in L0)\n");
+	fclose(f);
+}
+
 static void build_program(void)
 {
 	prog[0]  = pio_encode_pull(false, true);
@@ -69,6 +89,7 @@ static void build_program(void)
 int pio_rp1_setup(pio_rp1_t *h)
 {
 	build_program();
+	force_aspm_performance();
 	h->fd = open("/dev/pio0", O_RDWR);
 	h->ok = 0;
 	if (h->fd < 0) {
