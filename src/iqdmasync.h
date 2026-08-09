@@ -5,11 +5,12 @@
 #include "dma.h"
 #include "gpio.h"
 #include "dsp.h"
+#include "iqbasesender.h"
 
 #define MODE_IQ 0
 #define MODE_FREQ_A 1
 
-class iqdmasync:public bufferdma,public clkgpio,public pwmgpio,public pcmgpio
+class iqdmasync:public iqbasesender,public bufferdma,public clkgpio,public pwmgpio,public pcmgpio
 {
       
 	protected:
@@ -23,6 +24,7 @@ class iqdmasync:public bufferdma,public clkgpio,public pwmgpio,public pcmgpio
 	iqdmasync(uint64_t TuneFrequency,uint32_t SR,int Channel,uint32_t FifoSize,int Mode);
 	~iqdmasync();
 	void SetDmaAlgo();
+	void Setppm(double ppm) { clkgpio::Setppm(ppm); }
 	
 	void SetPhase(bool inversed);
 	void SetIQSample(uint32_t Index,std::complex<float> sample,int Harmonic);
