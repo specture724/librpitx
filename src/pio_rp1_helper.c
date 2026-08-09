@@ -140,6 +140,16 @@ int pio_rp1_setup(pio_rp1_t *h)
 		h->fd = -1;
 		return -1;
 	}
+	/* The default FIFO_THRESHOLD (4) makes the DMA start a 4-word burst
+	 * while fewer than 4 FIFO slots are actually free (DREQ/bus latency):
+	 * the burst overruns the 8-word TX FIFO and drops words, so the SM
+	 * consumes a corrupted stream at ~2x speed. With THRESHOLD=0 the DREQ
+	 * only fires when the FIFO is empty and a 4-word burst always fits.
+	 * Verified: a 256-word feed of (P=4997, X=25) paces exactly (80 ms). */
+	struct rp1_pio_sm_set_dmactrl_args da = { .sm = 0, .is_tx = 1,
+						   .ctrl = 0x80000100u };
+	if (ioctl(h->fd, PIO_IOC_SM_SET_DMACTRL, &da) < 0)
+		perror("pio_rp1 SET_DMACTRL");
 	h->ok = 1;
 	return 0;
 }
