@@ -5,8 +5,9 @@
 #include "stdio.h"
 #include "dma.h"
 #include "gpio.h"
+#include "ambasesender.h"
 
-class amdmasync:public bufferdma,public clkgpio,public pwmgpio,public pcmgpio
+class amdmasync:public ambasesender,public bufferdma,public clkgpio,public pwmgpio,public pcmgpio
 {
 	protected:
 	uint64_t tunefreq;

@@ -17,6 +17,10 @@ typedef struct {
  * driver-managed DMA (1024-byte x 4 bounce buffers) for GPIO4. */
 int pio_rp1_setup(pio_rp1_t *h);
 
+/* AM variant: 28-instruction program taking (P, X, A) triples; A == 0
+ * keeps the pin silent for the same sample duration (OOK envelope). */
+int pio_rp1_setup_am(pio_rp1_t *h);
+
 void pio_rp1_enable(pio_rp1_t *h);
 void pio_rp1_disable(pio_rp1_t *h);
 
