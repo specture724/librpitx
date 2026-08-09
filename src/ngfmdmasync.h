@@ -4,8 +4,9 @@
 #include "stdint.h"
 #include "dma.h"
 #include "gpio.h"
+#include "fmbasesender.h"
 
-class ngfmdmasync:public bufferdma,public clkgpio,public pwmgpio,public pcmgpio
+class ngfmdmasync:public fmbasesender,public bufferdma,public clkgpio,public pwmgpio,public pcmgpio
 {
 	protected:
 	uint64_t tunefreq;
