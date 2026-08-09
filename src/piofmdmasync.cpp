@@ -20,7 +20,8 @@ static void freq_to_px(double fi, uint32_t SR, uint32_t *P, uint32_t *X)
 	*P = (uint32_t)lround(half) - 3;
 	if (*P < 1)
 		*P = 1;
-	double x = PIO_CLK / (SR * ((double)*P + 3));
+	/* the waveform program runs X+1 half-periods per sample */
+	double x = PIO_CLK / (SR * ((double)*P + 3)) - 1.0;
 	if (x < 2.0)
 		x = 2.0;                  /* a 1-half-period sample never toggles */
 	*X = (uint32_t)x;
