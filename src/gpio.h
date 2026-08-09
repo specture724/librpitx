@@ -117,11 +117,23 @@ class generalgpio : public gpio
 #define RP1_CLK_GP0_SRC_PLL_SYS (6 << RP1_CLK_CTRL_AUXSRC_SHIFT)
 #define RP1_GPIO0_BASE (0x000D0000)
 #define RP1_GPIO0_LEN 0x80
+// PADS_BANK0: the output buffer sits behind the function mux. OD ("output
+// disable") resets to 1, so muxing a clock onto a pin is not enough - the pad
+// has to be opened too, or the pin stays silent. DRIVE also defaults to 4 mA,
+// which is why the BCM2835 "max power" call did nothing on the RP1.
+#define RP1_PADS_BASE (0x000F0000)
+#define RP1_PADS_LEN 0x100
+#define RP1_PAD_REG(gpio) ((0x04 + (gpio) * 4) / 4)
+#define RP1_PAD_OD (1 << 7)
+#define RP1_PAD_IE (1 << 6)
+#define RP1_PAD_DRIVE_MASK (3 << 4)
+#define RP1_PAD_DRIVE_12MA (3 << 4)
+#define RP1_PAD_SLEWFAST (1 << 0)
 #define RP1_GPIO_CTRL_OFFSET 0x4
 #define RP1_GPIO_CTRL_FUNCSEL_MASK 0x1f
 #define RP1_GPIO_CTRL_OUTOVER_MASK 0x3000
 #define RP1_GPIO_CTRL_OEOVER_MASK 0xc000
-#define RP1_GPIO_CTRL_FUNCSEL_ALT0 0x00 // GPIO4 = gpclk0
+#define RP1_GPIO_CTRL_FUNCSEL_ALT0 0x00 // GPIO4 = gpclk0, GPIO6 = gpclk2
 #define RP1_GPIO_CTRL_FUNCSEL_GPIO 0x05
 // PLL_SYS (offsets from RP1 clock manager base)
 #define RP1_PLL_SYS_CS (0x08000 / 4)
@@ -131,6 +143,41 @@ class generalgpio : public gpio
 #define RP1_PLL_CS_REFDIV_MASK 0xf
 #define RP1_PLL_PRIM_DIV1_SHIFT 16
 #define RP1_PLL_PRIM_DIV2_SHIFT 12
+#define RP1_PLL_PRIM_DIV1_MASK 0x00070000
+#define RP1_PLL_PRIM_DIV2_MASK 0x00007000
+#define RP1_PLL_CS_LOCK (1u << 31)
+#define RP1_PLL_PWR_PD (1 << 0)
+#define RP1_PLL_PWR_DACPD (1 << 1)
+#define RP1_PLL_PWR_DSMPD (1 << 2)
+#define RP1_PLL_PWR_POSTDIVPD (1 << 3)
+#define RP1_PLL_PWR_4PHASEPD (1 << 4)
+#define RP1_PLL_PWR_VCOPD (1 << 5)
+#define RP1_PLL_PWR_MASK 0x3f
+// PLL_VIDEO: a fractional-N PLL that is idle unless DPI/DSI is in use. Its
+// 24-bit feedback fraction is what lets the Pi 5 reach VHF/UHF, the same way
+// the BCM2835 port modulates PLLC.
+#define RP1_PLL_VIDEO_CS (0x10000 / 4)
+#define RP1_PLL_VIDEO_PWR (0x10004 / 4)
+#define RP1_PLL_VIDEO_FBDIV_INT (0x10008 / 4)
+#define RP1_PLL_VIDEO_FBDIV_FRAC (0x1000c / 4)
+#define RP1_PLL_VIDEO_PRIM (0x10010 / 4)
+#define RP1_PLL_VIDEO_FBDIV_FRAC_BITS 24
+// PLL_VIDEO VCO limits, measured on RP1 B0 with the on-chip frequency counter
+// (every step exact from 600 MHz to 2 GHz). 1600 MHz is kept as a conservative
+// ceiling since no datasheet figure is published.
+// NB: PLL_VIDEO_CS' LOCK bit reads 1 even when the VCO is not producing the
+// requested rate, so it must not be used as the only sanity check - staying
+// inside this window is what actually keeps the output correct.
+#define RP1_PLL_VCO_MIN 600000000.0
+#define RP1_PLL_VCO_MAX 1600000000.0
+// GP2 clock generator: AUXSRC 8 is pll_video, output enable bit 2, pin GPIO6.
+#define RP1_GP2_CTRL (0x194 / 4)
+#define RP1_GP2_DIV_INT (0x198 / 4)
+#define RP1_GP2_DIV_FRAC (0x19c / 4)
+#define RP1_CLK_GP2_SRC_PLL_VIDEO (8 << RP1_CLK_CTRL_AUXSRC_SHIFT)
+#define RP1_GPCLK_OE_GP2 (1 << 2)
+#define RP1_GP2_OUT_GPIO 6
+#define RP1_GP2_DIV_INT_MAX 0xffff
 // RP1 on-chip frequency counter (FC0)
 #define RP1_FC0_REF_KHZ (0x0021c / 4)
 #define RP1_FC0_MIN_KHZ (0x00220 / 4)
@@ -322,6 +369,7 @@ class clkgpio : public gpio
 	uint64_t CentralFrequency = 0;
 	generalgpio gengpio;
 	double clk_ppm = 0;
+	bool clk_ppm_from_user = false;
 
   public:
 	int PllFixDivider = 8; //Fix divider from the master clock in advanced mode
@@ -342,12 +390,30 @@ class clkgpio : public gpio
 	int SetMasterMultFrac(uint32_t Mult, uint32_t Frac);
 	uint32_t GetMasterFrac(double Frequency);
 	int SetRP1Frequency(double Frequency);
+	double GetRP1Gp0Master();
+	double RP1PpmFactor();
+	int SetRP1VideoPllFrequency(double Frequency);
+	void RestoreRP1VideoPll();
+	void SetRP1Drive(int ma);
+	void OpenRP1Pad(int gpio);
+	void RestoreRP1Pad();
+	void StopRP1Gp0();
 	void enableclk(int gpio);
 	void disableclk(int gpio);
 	void Setppm(double ppm);
 	void SetppmFromNTP();
 	void SetPLLMasterLoop(int Ki, int Kp, int Ka);
 	volatile uint32_t *rp1_gpioreg = NULL;
+	volatile uint32_t *rp1_padreg = NULL;
+	uint32_t rp1_pad_saved = 0;
+	int rp1_pad_drive_ma = 12;
+	int rp1_pad_saved_gpio = -1;
+	// RP1 high band: set once SetRP1VideoPllFrequency() has taken over
+	// pll_video, so enableclk()/disableclk() use GPIO6 instead of GPIO4 and
+	// the PLL gets handed back on the way out.
+	bool rp1_video_active = false;
+	uint32_t rp1_video_saved[8];
+	bool rp1_video_saved_valid = false;
 };
 
 //************************************ PWM GPIO ***************************************

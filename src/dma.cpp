@@ -18,6 +18,7 @@ This program is free software: you can redistribute it and/or modify
 
 #include "dma.h"
 #include "stdio.h"
+#include "stdlib.h"
 #include "util.h"
 #include "rpi.h"
 
@@ -32,8 +33,21 @@ extern "C"
 #define BUS_TO_PHYS(x) ((x)&~0xC0000000)
 
 dma::dma(int Channel,uint32_t CBSize,uint32_t UserMemSize) // Fixme! Need to check to be 256 Aligned for UserMem
-{ 
-	
+{
+	// The Raspberry Pi 5 has no BCM2835 DMA/PLL/PWM/PCM at these offsets: the
+	// peripheral base points at the RP1 (0x1F00000000) and every register
+	// write below would land on an unrelated RP1 register. Refuse to run
+	// instead of poking the RP1 at random.
+	if (host_is_rp1())
+	{
+		fprintf(stderr,
+			"librpitx: this mode uses the BCM2835 DMA path, which does not\n"
+			"          exist on the Raspberry Pi 5 (RP1). Refusing to run.\n"
+			"          Working on the Pi 5: tune, rpitx -m RF/RFA/IQ/IQFLOAT,\n"
+			"          piofm, pio_fsk.\n");
+		exit(1);
+	}
+
 	//Channel DMA is now hardcoded according to Raspi Model (DMA 7 for Pi4, DMA 14 for others)
 	uint64_t BCM2708_PERI_BASE =bcm_host_get_peripheral_address();
 	

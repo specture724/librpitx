@@ -110,10 +110,6 @@ void pioiqdmasync::push_sample(std::complex<float> sample, int Harmonic)
 	int amp_on = (fabsf(mydsp.amplitude) >= 0.125f);
 	uint32_t P, X, A;
 	freq_to_pxa(fi, SampleRate, amp_on, &P, &X, &A);
-	if (pending_words == 0 && !warned)
-		fprintf(stderr, "pioiqdmasync dbg: freq=%.1f fi=%.0f amp=%.2f "
-			"(P=%u X=%u A=%u)\n",
-			mydsp.frequency, fi, mydsp.amplitude, P, X, A);
 	pend[pending_words++] = P;
 	pend[pending_words++] = X;
 	pend[pending_words++] = A;
