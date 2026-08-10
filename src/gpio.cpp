@@ -595,8 +595,10 @@ int clkgpio::SetRP1VideoPllFrequency(double Frequency)
 	rp1_reg_write(gpioreg, RP1_PLL_VIDEO_CS,
 		      (rp1_reg_read(gpioreg, RP1_PLL_VIDEO_CS) & ~RP1_PLL_CS_REFDIV_MASK) | 1);
 	usleep(100);
-	// DSMPD must stay set when there is no fraction (delta-sigma off)
-	rp1_reg_write(gpioreg, RP1_PLL_VIDEO_PWR, fbdiv_frac ? 0 : RP1_PLL_PWR_DSMPD);
+	// DSMPD must stay set when there is no fraction (delta-sigma off), unless
+	// a burst backend intends to move fbdiv_frac while the PLL runs.
+	rp1_reg_write(gpioreg, RP1_PLL_VIDEO_PWR,
+		      (fbdiv_frac || rp1_want_dsm) ? 0 : RP1_PLL_PWR_DSMPD);
 
 	// Wait for lock, but do not trust it: measured on RP1 B0, CS_LOCK reads 1
 	// even for VCO settings that produce nothing like the requested rate.
@@ -628,6 +630,11 @@ int clkgpio::SetRP1VideoPllFrequency(double Frequency)
 	usleep(100);
 	rp1_reg_write(gpioreg, RP1_GPCLK_OE_CTRL,
 		      rp1_reg_read(gpioreg, RP1_GPCLK_OE_CTRL) | RP1_GPCLK_OE_GP2);
+
+	// remember the plan so SetRP1FrequencyFast() can retune with one write
+	rp1_vco_fbdiv_int = fbdiv_int;
+	rp1_post_div = (double)(best_d1 * best_d2) * (double)best_gp2;
+	rp1_xosc = xosc;
 
 	if (!rp1_video_active)
 		dbg_printf(0, "RP1: %.6f MHz needs pll_video, so the output moves "
@@ -677,6 +684,7 @@ void clkgpio::OpenRP1Pad(int gpio)
 	pad &= ~(RP1_PAD_OD | RP1_PAD_IE | RP1_PAD_DRIVE_MASK);
 	pad |= ((uint32_t)dsel << 4) | RP1_PAD_SLEWFAST;
 	rp1_reg_write(rp1_padreg, idx, pad);
+	rp1_pad_open_value = pad;
 	dbg_printf(1, "RP1 pad GPIO%d: 0x%02x -> 0x%02x (output on, %d mA, fast slew)\n",
 		   gpio, rp1_pad_saved, pad, dma[dsel]);
 }
@@ -703,6 +711,58 @@ void clkgpio::StopRP1Gp0()
 		rp1_reg_write(rp1_gpioreg, idx,
 			      (rp1_reg_read(rp1_gpioreg, idx) & ~RP1_GPIO_CTRL_FUNCSEL_MASK) | RP1_GPIO_CTRL_FUNCSEL_GPIO);
 	}
+}
+
+/*
+ * Key the carrier on and off without touching the synthesiser.
+ *
+ * The pad's OD bit gates the output buffer, so one register write (~161 ns
+ * over PCIe) takes the pin from driving the carrier to high-Z. That is the
+ * RP1 equivalent of what the BCM2835 path does by flipping GPFSEL between
+ * the clock function and input, and it keeps the PLL locked throughout.
+ */
+void clkgpio::KeyRP1Carrier(bool on)
+{
+	if (!rp1_padreg || rp1_pad_saved_gpio < 0)
+		return;
+	rp1_reg_write(rp1_padreg, RP1_PAD_REG(rp1_pad_saved_gpio),
+		      on ? rp1_pad_open_value : (rp1_pad_open_value | RP1_PAD_OD));
+}
+
+/*
+ * Retune within the current VCO integer by writing only fbdiv_frac.
+ *
+ * One write instead of the full programming sequence, and the PLL never
+ * leaves lock - this is what makes CPU-paced FSK practical. Returns false
+ * when the target needs a different fbdiv_int (or a different post-divider),
+ * in which case the caller has to do a full SetFrequency().
+ */
+bool clkgpio::SetRP1FrequencyFast(double Frequency)
+{
+	if (!rp1_video_active || rp1_xosc <= 0 || Frequency <= 0)
+		return false;
+
+	double fb = (Frequency * rp1_post_div) / rp1_xosc;
+	if ((uint32_t)fb != rp1_vco_fbdiv_int)
+		return false;
+
+	double frac = (fb - (double)rp1_vco_fbdiv_int) *
+		      (double)(1 << RP1_PLL_VIDEO_FBDIV_FRAC_BITS);
+	if (frac < 0)
+		frac = 0;
+	uint32_t f = (uint32_t)llround(frac);
+	if (f >> RP1_PLL_VIDEO_FBDIV_FRAC_BITS)
+		return false;
+
+	rp1_reg_write(gpioreg, RP1_PLL_VIDEO_FBDIV_FRAC, f);
+	return true;
+}
+
+// Keep the delta-sigma modulator powered even for an integer-N plan, so that
+// a later fbdiv_frac write actually moves the carrier.
+void clkgpio::SetRP1ModulationMode(bool on)
+{
+	rp1_want_dsm = on;
 }
 
 void clkgpio::RestoreRP1VideoPll()

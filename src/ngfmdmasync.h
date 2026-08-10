@@ -18,6 +18,10 @@ class ngfmdmasync:public fmbasesender,public bufferdma,public clkgpio,public pwm
 	void SetDmaAlgo();
 	
 	void SetPhase(bool inversed);
+	// disambiguate the ring API between fmbasesender and bufferdma/dma
+	int GetBufferAvailable() { return bufferdma::GetBufferAvailable(); }
+	int GetUserMemIndex() { return bufferdma::GetUserMemIndex(); }
+	int stop() { return dma::stop(); }
 	void SetFrequencySample(uint32_t Index,float Frequency);
 	void SetFrequencySamples(float *sample,size_t Size);
 }; 

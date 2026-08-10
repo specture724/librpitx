@@ -27,6 +27,17 @@ class iqdmasync:public iqbasesender,public bufferdma,public clkgpio,public pwmgp
 	void Setppm(double ppm) { clkgpio::Setppm(ppm); }
 	
 	void SetPhase(bool inversed);
+	void SetMode(int Mode) { ModeIQ = Mode; }
+	int GetMode() { return ModeIQ; }
+	void Retune(double Frequency, uint32_t SampleRate)
+	{
+		clkgpio::disableclk(4);
+		clkgpio::SetAdvancedPllMode(true);
+		clkgpio::SetCenterFrequency(Frequency, SampleRate);
+		clkgpio::SetFrequency(0);
+		clkgpio::enableclk(4);
+	}
+	int stop() { return dma::stop(); }
 	void SetIQSample(uint32_t Index,std::complex<float> sample,int Harmonic);
 	void SetFreqAmplitudeSample(uint32_t Index,std::complex<float> sample,int Harmonic);
 	void SetIQSamples(std::complex<float> *sample,size_t Size,int Harmonic);

@@ -395,6 +395,11 @@ class clkgpio : public gpio
 	int SetRP1VideoPllFrequency(double Frequency);
 	void RestoreRP1VideoPll();
 	void SetRP1Drive(int ma);
+	// Fast paths for the burst backends: key the carrier without touching the
+	// synthesiser, and retune inside the current VCO integer with one write.
+	void KeyRP1Carrier(bool on);
+	bool SetRP1FrequencyFast(double Frequency);
+	void SetRP1ModulationMode(bool on);
 	void OpenRP1Pad(int gpio);
 	void RestoreRP1Pad();
 	void StopRP1Gp0();
@@ -407,6 +412,11 @@ class clkgpio : public gpio
 	volatile uint32_t *rp1_padreg = NULL;
 	uint32_t rp1_pad_saved = 0;
 	int rp1_pad_drive_ma = 12;
+	uint32_t rp1_pad_open_value = 0;   // pad word with the output enabled
+	uint32_t rp1_vco_fbdiv_int = 0;    // current plan, for SetRP1FrequencyFast
+	double rp1_post_div = 1.0;
+	double rp1_xosc = 0.0;
+	bool rp1_want_dsm = false;
 	int rp1_pad_saved_gpio = -1;
 	// RP1 high band: set once SetRP1VideoPllFrequency() has taken over
 	// pll_video, so enableclk()/disableclk() use GPIO6 instead of GPIO4 and

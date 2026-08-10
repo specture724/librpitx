@@ -164,3 +164,12 @@ void pioiqdmasync::SetIQSamples(std::complex<float> *sample, size_t Size,
 			SetFreqAmplitudeSample((uint32_t)i, sample[i], Harmonic);
 	}
 }
+
+// Retune between bursts. The PIO derives the carrier from the sample stream
+// itself, so there is no synthesiser to reprogram - just move the centre.
+void pioiqdmasync::Retune(double Frequency, uint32_t SR)
+{
+	flush();
+	tunefreq = (uint64_t)Frequency;
+	SampleRate = SR ? SR : SampleRate;
+}

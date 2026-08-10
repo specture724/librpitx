@@ -19,6 +19,13 @@ class iqbasesender
 					    int Harmonic) = 0;
 	virtual void SetIQSamples(std::complex<float> *sample, size_t Size,
 				  int Harmonic) = 0;
+
+	/* sendiq can be retuned and switched between modes at runtime through
+	 * its shared-memory control block. */
+	virtual void SetMode(int Mode) = 0;
+	virtual int GetMode() = 0;
+	virtual void Retune(double Frequency, uint32_t SampleRate) = 0;
+	virtual int stop() { return 0; }
 };
 
 #endif

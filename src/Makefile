@@ -23,15 +23,18 @@ OBJS+=$(SRCXX:.cpp=.o)
 
 all: librpitx.a librpitx.so
 
+# $< not $^: with -MMD the .d files add every header as a prerequisite, and
+# $^ would hand those headers to the compiler too, which silently builds .gch
+# precompiled headers that then shadow the real ones on later builds.
 %.o: %.c
-	$(CXX) $(CFLAGS) -c $^
+	$(CXX) $(CFLAGS) -c $< -o $@
 
 %.o: %.cpp
-	$(CXX) $(CXXFLAGS) -c $^
+	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 # the /dev/pio0 helper must be plain C (the kernel PIO header is not C++-safe)
 pio_rp1_helper.o: pio_rp1_helper.c
-	$(CC) $(CFLAGS) -c $^
+	$(CC) $(CFLAGS) -c $< -o $@
 
 librpitx.a: $(OBJS)
 	$(AR) rc $@ $^

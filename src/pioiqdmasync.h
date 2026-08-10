@@ -42,6 +42,9 @@ class pioiqdmasync:public iqbasesender
 	void SetFreqAmplitudeSample(uint32_t Index, std::complex<float> sample,
 				    int Harmonic);
 	void SetIQSamples(std::complex<float> *sample, size_t Size, int Harmonic);
+	void SetMode(int Mode) { ModeIQ = Mode; }
+	int GetMode() { return ModeIQ; }
+	void Retune(double Frequency, uint32_t SampleRate);
 };
 
 #endif
