@@ -4,8 +4,9 @@
 #include "stdint.h"
 #include "dma.h"
 #include "gpio.h"
+#include "phasebasesender.h"
 
-class phasedmasync:public bufferdma,public clkgpio,public pwmgpio,public pcmgpio,public generalgpio
+class phasedmasync:public phasebasesender,public bufferdma,public clkgpio,public pwmgpio,public pcmgpio,public generalgpio
 {
 	protected:
 	uint64_t tunefreq;
@@ -18,5 +19,6 @@ class phasedmasync:public bufferdma,public clkgpio,public pwmgpio,public pcmgpio
 	void SetDmaAlgo();
 	void SetPhase(uint32_t Index,int Phase);
 	void SetPhaseSamples(int *sample,size_t Size);
+	int stop() { return dma::stop(); }
 };
 #endif

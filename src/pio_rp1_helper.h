@@ -8,6 +8,15 @@
 extern "C" {
 #endif
 
+/* The RP1 PIO runs from clk_sys, which is fixed at 200 MHz. */
+#define PIO_RP1_CLOCK_HZ 200000000.0
+
+/* The phase modulator streams the carrier itself, so it is limited by how
+ * fast userspace can push words through the driver's DMA rather than by the
+ * PIO. Measured on RP1 B0 with 32 KB buffers: 5.89 Mword/s = 188 Mbit/s.
+ * Keep ~15% margin, because an underrun is a gap in the carrier. */
+#define PIO_RP1_MAX_SERIAL_HZ 160000000.0
+
 typedef struct {
 	int fd;
 	int ok;
@@ -31,9 +40,15 @@ int pio_rp1_feed(pio_rp1_t *h, const uint32_t *words, size_t count);
 void pio_rp1_drain(pio_rp1_t *h);
 
 void pio_rp1_close(pio_rp1_t *h);
+/* Phase (PSK) modulator: a bit-serial output that shifts one bit per PIO
+ * cycle, so a repeating N-bit pattern makes the carrier and rotating that
+ * pattern shifts its phase. `serial_hz` is carrier * phases.
+ * Returns the serial rate actually programmed, or < 0 on failure. */
+double pio_rp1_setup_phase(pio_rp1_t *h, double serial_hz, int gpio);
 
 #ifdef __cplusplus
 }
 #endif
 
 #endif
+

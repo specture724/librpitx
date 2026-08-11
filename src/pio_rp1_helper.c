@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/ioctl.h>
+#include <math.h>
 
 #ifdef PIO_RP1_STUB
 /* Not a Raspberry Pi 5: no /dev/pio0, no rp1-pio kernel header. */
@@ -29,6 +30,11 @@ int pio_rp1_feed(pio_rp1_t *h, const uint32_t *words, size_t count)
 }
 void pio_rp1_drain(pio_rp1_t *h) { (void)h; }
 void pio_rp1_close(pio_rp1_t *h) { h->fd = -1; h->ok = 0; }
+double pio_rp1_setup_phase(pio_rp1_t *h, double serial_hz, int gpio)
+{
+	(void)serial_hz; (void)gpio;
+	return pio_rp1_setup(h);
+}
 #else
 
 typedef unsigned int uint;
@@ -311,4 +317,108 @@ void pio_rp1_close(pio_rp1_t *h)
 	h->ok = 0;
 }
 
+#endif
+
+#ifndef PIO_RP1_STUB
+/*
+ * Phase modulator.
+ *
+ * The BCM2835 path clocks the PWM serialiser at carrier * phases and shifts
+ * out a repeating pattern (0xCCCCCCCC for QPSK, i.e. 1100 1100...), so the
+ * pin toggles every two serial bits and rotating the word by one bit moves
+ * the waveform a quarter cycle. The PIO does the same thing with a one
+ * instruction program: `out pins, 1` with autopull at 32 bits shifts one bit
+ * per cycle straight from the DMA stream.
+ */
+double pio_rp1_setup_phase(pio_rp1_t *h, double serial_hz, int gpio)
+{
+	force_aspm_performance();
+	h->fd = open("/dev/pio0", O_RDWR);
+	h->ok = 0;
+	if (h->fd < 0) {
+		fprintf(stderr, "pio_rp1: cannot open /dev/pio0: %s\n",
+			strerror(errno));
+		return -1;
+	}
+
+	uint16_t prog[1];
+	prog[0] = pio_encode_out(pio_pins, 1);
+
+	struct rp1_pio_add_program_args ap;
+	memset(&ap, 0, sizeof(ap));
+	ap.num_instrs = 1;
+	ap.origin = RP1_PIO_ORIGIN_ANY;
+	memcpy(ap.instrs, prog, sizeof(prog));
+	int r = ioctl(h->fd, PIO_IOC_ADD_PROGRAM, &ap);
+	if (r < 0) {
+		perror("pio_rp1 ADD_PROGRAM (phase)");
+		close(h->fd); h->fd = -1;
+		return -1;
+	}
+
+	struct rp1_pio_sm_claim_args cl = { .mask = 1 };
+	if (ioctl(h->fd, PIO_IOC_SM_CLAIM, &cl)) {
+		perror("pio_rp1 SM_CLAIM");
+		close(h->fd); h->fd = -1;
+		return -1;
+	}
+	struct rp1_gpio_init_args gi = { .gpio = gpio };
+	ioctl(h->fd, PIO_IOC_GPIO_INIT, &gi);
+	struct rp1_gpio_set_function_args gf = { .gpio = gpio, .fn = GPIO_FUNC_PIO };
+	ioctl(h->fd, PIO_IOC_GPIO_SET_FUNCTION, &gf);
+
+	/* Integer divider only. The fractional part has just 8 bits, which is
+	 * far too coarse for a carrier (0.3% at small dividers, and that error
+	 * gets multiplied by the harmonic). An integer divider instead gives a
+	 * serial rate that is exactly known, and the carrier is then synthesised
+	 * to arbitrary precision by the phase accumulator in the caller. */
+	double div = PIO_RP1_CLOCK_HZ / serial_hz;
+	if (div < 1.0)
+		div = 1.0;
+	if (div > 65535.0)
+		div = 65535.0;
+	/* round the divider *up*, so the serial rate never exceeds the rate the
+	 * caller said it can keep fed - overshooting means carrier dropouts */
+	uint16_t div_int = (uint16_t)ceil(div - 1e-9);
+	if (div_int < 1)
+		div_int = 1;
+	uint8_t div_frac = 0;
+	double actual = PIO_RP1_CLOCK_HZ / (double)div_int;
+
+	pio_sm_config c = pio_get_default_sm_config();
+	sm_config_set_out_pins(&c, gpio, 1);
+	/* MSB first so a left rotation of the word advances the phase */
+	sm_config_set_out_shift(&c, false, true, 32);
+	sm_config_set_clkdiv_int_frac(&c, div_int, div_frac);
+	/* One instruction program: without an explicit wrap onto itself the SM
+	 * would run past it, stop consuming, and the DMA would time out. */
+	sm_config_set_wrap(&c, (uint)r, (uint)r);
+
+	struct rp1_pio_sm_init_args si = { .sm = 0, .initial_pc = (uint16_t)r,
+					   .config = c };
+	ioctl(h->fd, PIO_IOC_SM_INIT, &si);
+	struct rp1_pio_sm_set_pindirs_args pd = { .sm = 0,
+						  .dirs = 1u << gpio,
+						  .mask = 1u << gpio };
+	ioctl(h->fd, PIO_IOC_SM_SET_PINDIRS, &pd);
+
+	/* Bigger buffers than the other backends: this streams the carrier
+	 * itself, ~25 MB/s at 200 Mbit/s, and small buffers cannot keep up. */
+	struct rp1_pio_sm_config_xfer32_args cx = { .sm = 0,
+						    .dir = PIO_DIR_TO_SM,
+						    .buf_size = 32768,
+						    .buf_count = 4 };
+	if (ioctl(h->fd, PIO_IOC_SM_CONFIG_XFER32, &cx)) {
+		perror("pio_rp1 CONFIG_XFER32 (phase)");
+		close(h->fd); h->fd = -1;
+		return -1;
+	}
+	struct rp1_pio_sm_set_dmactrl_args da = { .sm = 0, .is_tx = 1,
+						   .ctrl = 0x80000100u };
+	if (ioctl(h->fd, PIO_IOC_SM_SET_DMACTRL, &da) < 0)
+		perror("pio_rp1 SET_DMACTRL");
+
+	h->ok = 1;
+	return actual;
+}
 #endif

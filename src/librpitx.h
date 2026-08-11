@@ -33,6 +33,8 @@ This program is free software: you can redistribute it and/or modify
 #include "ookbasesender.h"
 #include "fskbasesender.h"
 #include "pllburst.h"
+#include "phasebasesender.h"
+#include "piophasedmasync.h"
 #include "rpitxbackend.h"
 #include "dsp.h"
 #include "ookburst.h"

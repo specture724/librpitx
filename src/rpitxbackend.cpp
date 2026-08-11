@@ -12,6 +12,8 @@
 #include "pioamdmasync.h"
 #include "pioiqdmasync.h"
 #include "pllburst.h"
+#include "phasedmasync.h"
+#include "piophasedmasync.h"
 
 // Above this the RP1 PIO cannot make the carrier at all, so the sample-exact
 // PIO path has to give way to the CPU-paced pll_video path.
@@ -81,4 +83,33 @@ fskbasesender *NewFskBurst(uint64_t TuneFrequency, float SymbolRate,
 				    FifoSize, Upsample, RatioRamp);
 	return new pllfskburst(TuneFrequency, SymbolRate, Deviation, Upsample,
 			       RatioRamp);
+}
+
+phasebasesender *NewPhaseSender(uint64_t TuneFrequency, uint32_t SampleRate,
+				int NumberOfPhase, int Channel,
+				uint32_t FifoSize)
+{
+	if (!host_is_rp1())
+		return new phasedmasync(TuneFrequency, SampleRate, NumberOfPhase,
+					Channel, FifoSize);
+	return new piophasedmasync(TuneFrequency, SampleRate, NumberOfPhase,
+				   Channel, FifoSize);
+}
+
+double RpitxPhaseMaxCarrier(int NumberOfPhase)
+{
+	if (!host_is_rp1())
+		return 0;
+	return PIOPHASE_MAX_CARRIER(NumberOfPhase);
+}
+
+double RpitxPhaseAchievable(double Carrier, int NumberOfPhase)
+{
+	if (!host_is_rp1() || Carrier <= 0)
+		return Carrier;
+	if (Carrier > PIOPHASE_MAX_CARRIER(NumberOfPhase))
+		return 0;
+	/* The carrier comes from a 32-bit phase accumulator, so it is exact to
+	 * about 0.02 Hz - the only real constraint is the ceiling above. */
+	return Carrier;
 }

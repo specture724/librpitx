@@ -8,6 +8,7 @@
 #include "iqbasesender.h"
 #include "ookbasesender.h"
 #include "fskbasesender.h"
+#include "phasebasesender.h"
 
 /*
  * One place that decides which transmitter backend a tool gets, so the tools
@@ -42,6 +43,20 @@ ookbasesender *NewOokBurst(uint64_t TuneFrequency, float SymbolRate,
 
 ooktimingbasesender *NewOokTiming(uint64_t TuneFrequency,
 				  size_t MaxMessageDuration);
+
+phasebasesender *NewPhaseSender(uint64_t TuneFrequency, uint32_t SampleRate,
+				int NumberOfPhase, int Channel,
+				uint32_t FifoSize);
+
+/* Highest carrier the RP1 phase modulator can make, so dvbrf can pick a
+ * harmonic that fits. Zero on a BCM2835 Pi, where the PWM limit applies. */
+double RpitxPhaseMaxCarrier(int NumberOfPhase);
+
+/* What the hardware would actually produce if asked for this carrier. The
+ * RP1 clock divider has only 8 fractional bits, so the request is quantised;
+ * dvbrf uses this to pick the harmonic whose product lands closest to the
+ * frequency the user asked for. Returns the request unchanged on BCM2835. */
+double RpitxPhaseAchievable(double Carrier, int NumberOfPhase);
 
 fskbasesender *NewFskBurst(uint64_t TuneFrequency, float SymbolRate,
 			   float Deviation, int Channel, uint32_t FifoSize,
