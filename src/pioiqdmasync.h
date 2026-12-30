@@ -10,7 +10,7 @@
 
 /* Raspberry Pi 5 (RP1) IQ backend for rpitx's IQ / IQFLOAT modes.
  *
- * 相位差给出瞬时频偏，包络沿用 AM 的低频通断和高频脉冲密度调制。 */
+ * 相位差给出瞬时频偏，包络沿用 AM 的脉冲密度调制。 */
 class pioiqdmasync:public rp1::PioSender<iqbasesender, 252>
 {
 	private:

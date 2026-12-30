@@ -19,8 +19,9 @@ void pioiqdmasync::SetIQSample(uint32_t, std::complex<float> sample, int harmoni
 	if (harmonic <= 0 || !std::isfinite(sample.real()) || !std::isfinite(sample.imag()))
 		return fail("invalid IQ sample");
 	mydsp.pushsample(sample);
+	if (!std::isfinite(mydsp.amplitude)) return fail("invalid IQ envelope");
 	encode(double(tunefreq) + mydsp.frequency / harmonic, SampleRate,
-	       mydsp.amplitude >= 0.125 ? rp1::Wave::On : rp1::Wave::Off, mydsp.amplitude);
+	       rp1::Wave::On, rp1::iq_level(mydsp.amplitude));
 }
 
 void pioiqdmasync::SetFreqAmplitudeSample(uint32_t, std::complex<float> sample,
@@ -29,7 +30,7 @@ void pioiqdmasync::SetFreqAmplitudeSample(uint32_t, std::complex<float> sample,
 	if (harmonic <= 0 || !std::isfinite(sample.imag()))
 		return fail("invalid frequency/amplitude sample");
 	encode(double(tunefreq) + double(sample.real()) / harmonic, SampleRate,
-	       sample.imag() >= 0.5f ? rp1::Wave::On : rp1::Wave::Off, sample.imag());
+	       rp1::Wave::On, rp1::spectrum_level(sample.imag()));
 }
 
 void pioiqdmasync::SetIQSamples(std::complex<float> *sample, size_t size, int harmonic)
@@ -47,9 +48,8 @@ void pioiqdmasync::Retune(double hz, uint32_t rate)
 {
 	if (!hdl.ok) return;
 	if (!rate) rate = SampleRate;
-	uint32_t p, x;
-	if (rp1::use_pll(hz) || rp1::use_serial(hz) != rp1::use_serial(tunefreq) ||
-	    !rp1::PioTiming().encode(std::floor(hz), rate, rp1::Wave::Off, p, x))
+	if (!(hz >= 1 && hz <= RPITX_PIO_MAX_CARRIER) || rate > RPITX_PIO_MAX_CARRIER ||
+	    rp1::use_serial(hz) != rp1::use_serial(tunefreq))
 		return fail("invalid IQ retune");
 	flush();
 	if (!hdl.ok) return;

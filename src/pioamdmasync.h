@@ -8,7 +8,7 @@
 
 /* Raspberry Pi 5 (RP1) AM backend for rpitx's RFA mode.
  *
- * 1 MHz 以下使用 P、X、A 控制周期和通断，1 至 20 MHz 使用脉冲密度调制。 */
+ * 采用脉冲密度调制输出八档幅度和静音。 */
 class pioamdmasync:public rp1::PioSender<ambasesender, 252>
 {
 	private:

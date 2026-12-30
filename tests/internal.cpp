@@ -30,6 +30,12 @@ int main()
 	measure("FM", fm, [&](int i){ fm.SetFrequencySample(i, i % 2 ? -7000 : 7000); });
 	pioamdmasync am(20000000, rate, 0, 0);
 	measure("AM", am, [&](int i){ am.SetAmSample(i, i % 3 != 0); });
+	pioamdmasync low(77500, rate, 0, 0);
+	measure("AM 77.5 kHz", low, [&](int i){ low.SetAmSample(i, (i % 9) / 8.f); });
+	pioiqdmasync levels(77500, rate, 0, 0, 1);
+	measure("DDS 77.5 kHz", levels, [&](int i){
+		levels.SetFreqAmplitudeSample(i, {0, float(i % 9)}, 1);
+	});
 	pioiqdmasync iq(1000000, rate, 0, 0, 0);
 	measure("IQ", iq, [&](int i){ iq.SetIQSample(i, std::polar(1.f, i * 0.1f), 1); });
 	piophasedmasync phase(25000000, rate, 4, 0, 0);

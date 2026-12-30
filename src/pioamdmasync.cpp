@@ -10,8 +10,7 @@ pioamdmasync::pioamdmasync(uint64_t hz, uint32_t rate, int, uint32_t)
 void pioamdmasync::SetAmSample(uint32_t, float amplitude)
 {
 	if (!std::isfinite(amplitude)) return fail("invalid AM amplitude");
-	encode(tunefreq, SampleRate, std::fabs(amplitude) > 0.01f ?
-	       rp1::Wave::On : rp1::Wave::Off, std::fabs(amplitude));
+	encode(tunefreq, SampleRate, rp1::Wave::On, rp1::am_level(amplitude));
 }
 
 void pioamdmasync::SetAmSamples(float *sample, size_t size)

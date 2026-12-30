@@ -79,7 +79,7 @@ protected:
 	}
 
 	unsigned divider_x2 = 4;
-	void serial(uint32_t increment, uint32_t offset, uint32_t rate, uint32_t level = 65536)
+	void serial(uint32_t increment, uint32_t offset, uint32_t rate, unsigned level = 8)
 	{
 		const uint64_t ns = 80 * divider_x2;
 		const uint64_t scale = uint64_t(rate) * divider_x2;
@@ -88,8 +88,8 @@ protected:
 		residual %= scale;
 		while (hdl.ok && count) {
 			// 每个完整输出字进行一次脉冲密度调制，关闭输出期间保持载波相位连续。
-			if (bits.aligned()) density = (density & 65535) + level;
-			bool silent = density < 65536 || !level;
+			if (bits.aligned()) density = (density & 7) + level;
+			bool silent = density < 8 || !level;
 			if (bits.aligned() && count >= 32) {
 				emit(silent ? 0 : PhaseWord::block(phase + offset, increment), ns);
 				phase += 32 * increment;
@@ -105,30 +105,29 @@ protected:
 
 	bool setup(uint64_t hz, uint32_t rate, Wave wave)
 	{
-		if (!use_serial(hz)) {
+		if (wave == Wave::FM && !use_serial(hz)) {
 			uint32_t p, x;
-			return timing.encode(hz, rate, wave, p, x) &&
-				(wave == Wave::FM ? pio_rp1_setup(&hdl) : pio_rp1_setup_am(&hdl)) == 0;
+			return timing.encode(hz, rate, wave, p, x) && pio_rp1_setup(&hdl) == 0;
 		}
-		// 高频时整周期取整会吞掉窄带频偏。与 DVB 共用 GPIO4 串行器。
-		if (use_pll(hz) || !rate || rate > RPITX_PIO_MAX_CARRIER) return false;
-		limit = 65536;
+		if (!hz || use_pll(hz) || !rate || rate > RPITX_PIO_MAX_CARRIER) return false;
+		// 低频包络以 25 Mbit/s 输出，保持各频段的 DMA 缓冲时长相同。
+		divider_x2 = use_serial(hz) ? 4 : 16;
+		limit = 262144 / divider_x2;
 		words.reset(new uint32_t[limit]);
-		return pio_rp1_setup_phase(&hdl, PIO_RP1_MAX_SERIAL_HZ, 4) == PIO_RP1_CLOCK_HZ/2;
+		const double speed = 2 * PIO_RP1_CLOCK_HZ / divider_x2;
+		return pio_rp1_setup_phase(&hdl, speed, 4) == speed;
 	}
 
 	void reset_rate() { residual = 0; timing.residual = 0; }
 
-	void encode(double hz, uint32_t rate, Wave wave, double amplitude = 1)
+	void encode(double hz, uint32_t rate, Wave wave, unsigned level = 8)
 	{
 		if (!hdl.ok) return;
 		if (hdl.frame_words == 1) {
-			if (!(hz > 0 && hz <= RPITX_PIO_MAX_CARRIER) || !rate || !std::isfinite(amplitude))
+			const double speed = 2 * PIO_RP1_CLOCK_HZ / divider_x2;
+			if (!(hz > 0 && hz <= RPITX_PIO_MAX_CARRIER && hz < speed/2) || !rate || level > 8)
 				return fail("unsupported serial frequency or sample rate");
-			uint32_t level = amplitude >= 1 ? 65536 : amplitude <= 0 ? 0 :
-			                 uint32_t(std::lround(amplitude * 65536));
-			serial(uint32_t(std::llround(hz * 4294967296.0 / (PIO_RP1_CLOCK_HZ/2))),
-			       0, rate, level);
+			serial(uint32_t(std::llround(hz * 4294967296.0 / speed)), 0, rate, level);
 			return;
 		}
 		uint32_t p, x;
@@ -140,7 +139,6 @@ protected:
 		batch_ns += timing.sample_ns;
 		emit(p, timing.sample_ns);
 		emit(x, timing.sample_ns);
-		if (wave != Wave::FM) emit(timing.gate, timing.sample_ns);
 	}
 
 public:
