@@ -7,6 +7,10 @@
 
 class gpio
 {
+  protected:
+	// 延迟映射，仅供 RP1 发送器在参数检查通过后初始化。
+	struct Deferred {};
+	explicit gpio(Deferred) : gpiolen(0) {}
 	public:
   bool pi_is_2711=false;	
   bool pi_is_rp1=false;
@@ -88,6 +92,8 @@ enum
 
 class generalgpio : public gpio
 {
+	friend class clkgpio;
+	explicit generalgpio(Deferred tag) : gpio(tag) {}
 
   public:
 	generalgpio();
@@ -140,7 +146,7 @@ class generalgpio : public gpio
 #define RP1_PLL_SYS_FBDIV_INT (0x08008 / 4)
 #define RP1_PLL_SYS_FBDIV_FRAC (0x0800c / 4)
 #define RP1_PLL_SYS_PRIM (0x08010 / 4)
-#define RP1_PLL_CS_REFDIV_MASK 0xf
+#define RP1_PLL_CS_REFDIV_MASK 0x3f
 #define RP1_PLL_PRIM_DIV1_SHIFT 16
 #define RP1_PLL_PRIM_DIV2_SHIFT 12
 #define RP1_PLL_PRIM_DIV1_MASK 0x00070000
@@ -178,6 +184,26 @@ class generalgpio : public gpio
 #define RP1_GPCLK_OE_GP2 (1 << 2)
 #define RP1_GP2_OUT_GPIO 6
 #define RP1_GP2_DIV_INT_MAX 0xffff
+
+namespace rp1 {
+// 只匹配本库使用的引脚、复用功能、源和使能位，避免改动其他 GPIO。
+inline bool matches_clock(int pin, uint32_t mux, uint32_t ctrl, uint32_t oe)
+{
+	if (pin != 4 && pin != RP1_GP2_OUT_GPIO)
+		return false;
+	unsigned source = pin == 4 ? RP1_CLK_GP0_SRC_PLL_SYS : RP1_CLK_GP2_SRC_PLL_VIDEO;
+	unsigned mask = pin == 4 ? 1u : RP1_GPCLK_OE_GP2;
+	return (mux & (RP1_GPIO_CTRL_FUNCSEL_MASK | RP1_GPIO_CTRL_OUTOVER_MASK |
+		RP1_GPIO_CTRL_OEOVER_MASK)) == RP1_GPIO_CTRL_FUNCSEL_ALT0 &&
+		(ctrl & RP1_CLK_CTRL_AUXSRC_MASK) == source &&
+		(ctrl & RP1_CLK_CTRL_ENABLE) && (oe & mask);
+}
+
+inline bool video_busy(unsigned gp2, unsigned power, bool known, unsigned users)
+{
+	return (gp2 & RP1_CLK_CTRL_ENABLE) || (known ? users != 0 : !(power & RP1_PLL_PWR_PD));
+}
+}
 // RP1 on-chip frequency counter (FC0)
 #define RP1_FC0_REF_KHZ (0x0021c / 4)
 #define RP1_FC0_MIN_KHZ (0x00220 / 4)
@@ -362,6 +388,8 @@ enum
 class clkgpio : public gpio
 {
   protected:
+	explicit clkgpio(Deferred tag) : gpio(tag), gengpio(tag) {}
+	bool InitRP1Sender();
 	int pllnumber;
 	int Mash;
 	uint64_t Pllfrequency;
@@ -402,7 +430,8 @@ class clkgpio : public gpio
 	void SetRP1ModulationMode(bool on);
 	void OpenRP1Pad(int gpio);
 	void RestoreRP1Pad();
-	void StopRP1Gp0();
+	void RestoreRP1Gp0();
+	void StopRP1All();
 	void enableclk(int gpio);
 	void disableclk(int gpio);
 	void Setppm(double ppm);
@@ -411,6 +440,11 @@ class clkgpio : public gpio
 	volatile uint32_t *rp1_gpioreg = NULL;
 	volatile uint32_t *rp1_padreg = NULL;
 	uint32_t rp1_pad_saved = 0;
+	uint32_t rp1_ctrl_saved = 0;
+	uint32_t rp1_gp0_saved[3] = {};
+	uint32_t rp1_oe_saved = 0;
+	bool rp1_gp0_saved_valid = false;
+	bool rp1_keyed = true;
 	int rp1_pad_drive_ma = 12;
 	uint32_t rp1_pad_open_value = 0;   // pad word with the output enabled
 	uint32_t rp1_vco_fbdiv_int = 0;    // current plan, for SetRP1FrequencyFast

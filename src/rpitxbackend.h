@@ -9,6 +9,7 @@
 #include "ookbasesender.h"
 #include "fskbasesender.h"
 #include "phasebasesender.h"
+#include "rp1plan.h"
 
 /*
  * One place that decides which transmitter backend a tool gets, so the tools
@@ -19,15 +20,17 @@
  * with different trade-offs:
  *
  *   PIO  - a state machine makes a square wave and the driver's DMA paces the
- *          samples exactly, but the carrier cannot exceed ~25 MHz.
+ *          samples, but the carrier cannot exceed 20 MHz.
  *   PLL  - pll_video drives the carrier anywhere up to 1.6 GHz, but symbols
  *          are paced by the CPU, so it suits slow/narrowband modes.
  *
  * The factories pick PIO below RPITX_PIO_MAX_CARRIER and PLL above it, which
  * gives exact timing on HF and full band coverage on VHF/UHF.
  */
-#define RPITX_PIO_MAX_CARRIER 25000000.0
 
+// Pi 5：构造和每批发送后检查 ok()，结束时显式调用 stop() 刷新尾批。
+// stop() 成功返回 0，失败返回 -1。重复停止保留结果，ok() 反映最终状态。
+// BCM 的 ok() 默认返回 true，沿用原有 DMA 停止行为。
 fmbasesender *NewFmSender(uint64_t TuneFrequency, uint32_t SampleRate,
 			  int Channel, uint32_t FifoSize, bool UsePwm = false);
 

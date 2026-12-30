@@ -27,6 +27,12 @@ extern "C" {
 #include <string.h>
 #include "util.h"
 #include "rpi.h"
+#include "rp1plan.h"
+#include <initializer_list>
+
+#ifdef RP1_INTERNAL_TEST
+extern "C" const int rp1_internal_clock_output = 0;
+#endif
 
 // RP1 sits behind PCIe on the Pi 5. If the link is in L1 (ASPM) power
 // management, accesses to RP1 registers can return garbage or be dropped.
@@ -34,7 +40,6 @@ extern "C" {
 // RC Slot Control register (a BCM2712 peripheral-bus fence) before each RP1
 // access; replicate that here.
 static volatile uint32_t *rp1_rc_base = NULL;
-static bool rp1_rc_mapped = false;
 
 static void rp1_pace(void)
 {
@@ -44,14 +49,11 @@ static void rp1_pace(void)
 		rp1_rc_base[0xc0 / 4] = 0;
 }
 
-static void rp1_map_rc(void)
+static bool rp1_map_rc()
 {
-	if (!rp1_rc_mapped)
-	{
-		// BCM2712 PCIe root complex config space (fixed AXI address)
-		rp1_rc_base = (uint32_t *)mapmem(0x1000120000ULL, 0x1000);
-		rp1_rc_mapped = true;
-	}
+	if (!rp1_rc_base)
+		rp1_rc_base = (uint32_t *)mapmem_checked(0x1000120000ULL, 0x1000);
+	return rp1_rc_base != NULL;
 }
 
 static void rp1_reg_write(volatile uint32_t *regs, uint32_t idx, uint32_t val)
@@ -78,7 +80,11 @@ gpio::gpio(uint64_t base, uint32_t len)
 		gpioreg = NULL;
 		return;
 	}
-	gpioreg = (uint32_t *)mapmem(GetPeripheralBase()+base, len);
+	uint64_t peripheral = GetPeripheralBase();
+	// 旧 BCM 外设偏移在 RP1 上会指向无关寄存器。
+	if (pi_is_rp1 && (base != RP1_CLOCK_BASE || len != RP1_CLOCK_LEN))
+		return;
+	gpioreg = (uint32_t *)mapmem(peripheral + base, len);
 }
 
 gpio::~gpio()
@@ -130,14 +136,14 @@ uint32_t get_hwbase(void)
 	dbg_printf(1,"Ranges data too short\n");
     }
 
-    fclose(fd);
+    if (fd)
+        fclose(fd);
 
     return ret;
 }
 
 uint64_t gpio::GetPeripheralBase()
 {
-	RASPBERRY_PI_INFO_T info;
 	uint64_t BCM2708_PERI_BASE =bcm_host_get_peripheral_address();
 	dbg_printf(1,"Peri Base = %llx SDRAM %x\n",(unsigned long long)bcm_host_get_peripheral_address(),bcm_host_get_sdram_address());
 	if(BCM2708_PERI_BASE==0xFE000000) // Fixme , could be inspect without this hardcoded value
@@ -182,26 +188,35 @@ clkgpio::clkgpio() : gpio(host_is_rp1() ? RP1_CLOCK_BASE : CLK_BASE,
 	{
 		// RP1: also map the GPIO0 bank for clock pin muxing and the pad
 		// bank, whose output buffer has to be opened separately
-		rp1_map_rc();
+		if (!rp1_map_rc()) exit(-1);
 		rp1_gpioreg = (uint32_t *)mapmem(0x1F00000000ULL + RP1_GPIO0_BASE, RP1_GPIO0_LEN);
 		rp1_padreg = (uint32_t *)mapmem(0x1F00000000ULL + RP1_PADS_BASE, RP1_PADS_LEN);
+		return;
 	}
 	padgpio level;
 	level.setlevel(7); //MAX Power 
 }
 
+bool clkgpio::InitRP1Sender()
+{
+	if (!host_is_rp1()) return false;
+	const uint64_t peripheral = GetPeripheralBase();
+	if (!pi_is_rp1) return false;
+	gpiolen = RP1_CLOCK_LEN;
+	gpioreg = (uint32_t *)mapmem_checked(peripheral + RP1_CLOCK_BASE, gpiolen);
+	if (!gpioreg || !rp1_map_rc()) return false;
+	rp1_gpioreg = (uint32_t *)mapmem_checked(peripheral + RP1_GPIO0_BASE, RP1_GPIO0_LEN);
+	if (!rp1_gpioreg) return false;
+	rp1_padreg = (uint32_t *)mapmem_checked(peripheral + RP1_PADS_BASE, RP1_PADS_LEN);
+	return rp1_padreg != NULL;
+}
+
 clkgpio::~clkgpio()
 {
+	if (!gpioreg) return;
 	if (pi_is_rp1)
 	{
-		// Stop GP0 and its output enable
-		rp1_reg_write(gpioreg, RP1_GP0_CTRL,
-			      rp1_reg_read(gpioreg, RP1_GP0_CTRL) & ~RP1_CLK_CTRL_ENABLE);
-		rp1_reg_write(gpioreg, RP1_GPCLK_OE_CTRL,
-			      rp1_reg_read(gpioreg, RP1_GPCLK_OE_CTRL) & ~1);
-		// Never leave pll_video hijacked: a DPI/DSI panel needs it back.
-		RestoreRP1VideoPll();
-		RestoreRP1Pad();
+		disableclk(4);
 		if (rp1_gpioreg)
 			unmapmem((void*)rp1_gpioreg, RP1_GPIO0_LEN);
 		if (rp1_padreg)
@@ -215,6 +230,7 @@ clkgpio::~clkgpio()
 
 int clkgpio::SetPllNumber(int PllNo, int MashType)
 {
+	if (pi_is_rp1) return -1;
 	print_clock_tree();
 	if (PllNo < 8)
 		pllnumber = PllNo;
@@ -235,6 +251,7 @@ int clkgpio::SetPllNumber(int PllNo, int MashType)
 
 uint64_t clkgpio::GetPllFrequency(int PllNo)
 {
+	if (pi_is_rp1) return 0;
 	uint64_t Freq = 0;
 	SetppmFromNTP();
 	switch (PllNo)
@@ -269,6 +286,7 @@ uint64_t clkgpio::GetPllFrequency(int PllNo)
 
 int clkgpio::SetClkDivFrac(uint32_t Div, uint32_t Frac)
 {
+	if (pi_is_rp1) return -1;
 
 	gpioreg[GPCLK_DIV] = 0x5A000000 | ((Div) << 12) | Frac;
 	usleep(100);	
@@ -280,6 +298,7 @@ int clkgpio::SetClkDivFrac(uint32_t Div, uint32_t Frac)
 
 int clkgpio::SetMasterMultFrac(uint32_t Mult, uint32_t Frac)
 {
+	if (pi_is_rp1) return -1;
 
 	//dbg_printf(1,"Master Mult %d Frac %d\n",Mult,Frac);
 	gpioreg[PLLC_CTRL] = (0x5a << 24) | (0x21 << 12) | Mult; //PDIV=1
@@ -292,10 +311,7 @@ int clkgpio::SetMasterMultFrac(uint32_t Mult, uint32_t Frac)
 int clkgpio::SetFrequency(double Frequency)
 {
 	if (pi_is_rp1)
-	{
-		SetRP1Frequency(Frequency);
-		return 0;
-	}
+		return SetRP1Frequency(Frequency);
 	if (ModulateFromMasterPLL)
 	{
 
@@ -361,17 +377,19 @@ double clkgpio::GetRP1Gp0Master()
 
 int clkgpio::SetRP1Frequency(double Frequency)
 {
-	// RP1 (Pi 5): GP0 output clock driven from PLL_SYS (typically 200 MHz).
-	double master = GetRP1Gp0Master();
 	double target = (double)CentralFrequency + Frequency;
 
-	if (target <= 0)
+	if (!pi_is_rp1 || !std::isfinite(target) || target <= 0 ||
+	    !(RP1PpmFactor() >= 0.5 && RP1PpmFactor() <= 1.5))
 	{
 		dbg_printf(0, "RP1: invalid frequency %f Hz\n", target);
 		return -1;
 	}
 
-	master *= RP1PpmFactor();
+	// 调制和重调谐保持 GPIO6，避免每个样本重新读取系统时钟。
+	bool fixed_video = rp1_want_dsm || rp1_video_active;
+	double master = fixed_video || target >= rp1::gpio_limit ? 0 :
+			GetRP1Gp0Master() * RP1PpmFactor();
 
 	// GP0 is a clock *divider* off PLL_SYS, not a PLL: a non-integer ratio
 	// makes it dither between two divisors, and the output is a comb of
@@ -379,21 +397,21 @@ int clkgpio::SetRP1Frequency(double Frequency)
 	// exactly - everything else (and anything above PLL_SYS) goes to
 	// pll_video, which is a real fractional-N PLL and can put a large
 	// integer divider after it.
-	double Freqresult = master / target;
-	double rounded = floor(Freqresult + 0.5);
-	bool exact = (rounded >= 1.0) &&
-		     (fabs(master / rounded - target) < 0.5);   // within 0.5 Hz
-	if (target > master || !exact)
-	{
-		if (target <= master)
-			dbg_printf(1, "RP1: %.0f Hz is not an exact PLL_SYS divide "
-				      "(%.4f); using pll_video for a clean carrier\n",
-				   target, Freqresult);
+	if (rp1::use_video(target, master, fixed_video))
 		return SetRP1VideoPllFrequency(target);
-	}
 
-	uint32_t Div = (uint32_t)rounded;
+	uint32_t Div = (uint32_t)round(master / target);
 	uint32_t Frac = 0;
+	if (!rp1_gp0_saved_valid)
+	{
+		rp1_gp0_saved[0] = rp1_reg_read(gpioreg, RP1_GP0_CTRL);
+		rp1_gp0_saved[1] = rp1_reg_read(gpioreg, RP1_GP0_DIV_INT);
+		rp1_gp0_saved[2] = rp1_reg_read(gpioreg, RP1_GP0_DIV_FRAC);
+		rp1_oe_saved = rp1_reg_read(gpioreg, RP1_GPCLK_OE_CTRL);
+		if (rp1_gp0_saved[0] & RP1_CLK_CTRL_ENABLE)
+			return -1;
+		rp1_gp0_saved_valid = true;
+	}
 
 	dbg_printf(1, "RP1 GP0 master=%f Hz target=%f Hz div=%u frac=%u\n",
 		   master, target, Div, Frac);
@@ -411,8 +429,6 @@ int clkgpio::SetRP1Frequency(double Frequency)
 	rp1_reg_write(gpioreg, RP1_GP0_CTRL,
 		      rp1_reg_read(gpioreg, RP1_GP0_CTRL) | RP1_CLK_CTRL_ENABLE);
 	usleep(100);
-	rp1_reg_write(gpioreg, RP1_GPCLK_OE_CTRL,
-		      rp1_reg_read(gpioreg, RP1_GPCLK_OE_CTRL) | 1);
 	return 0;
 }
 
@@ -433,7 +449,10 @@ int clkgpio::SetRP1Frequency(double Frequency)
  */
 int clkgpio::SetRP1VideoPllFrequency(double Frequency)
 {
-	if (Frequency <= 0)
+	if (!pi_is_rp1 || rp1_gp0_saved_valid || !std::isfinite(Frequency) ||
+	    Frequency < RP1_PLL_VCO_MIN / (49.0 * RP1_GP2_DIV_INT_MAX) ||
+	    Frequency > RP1_PLL_VCO_MAX ||
+	    !(RP1PpmFactor() >= 0.5 && RP1PpmFactor() <= 1.5))
 	{
 		dbg_printf(0, "RP1: invalid frequency %f Hz\n", Frequency);
 		return -1;
@@ -444,12 +463,58 @@ int clkgpio::SetRP1VideoPllFrequency(double Frequency)
 	uint32_t best_d1 = 0, best_d2 = 0, best_gp2 = 0;
 	double best_vco = 0;
 
+	// Around 400 MHz the old planner used VCO ~1.6 GHz / GP2 div 4.  Some
+	// RP1 parts do not produce a usable GPCLK at that upper VCO corner, so
+	// just above 400 MHz worked while just below did not.  Prefer a VCO of
+	// about three times the requested carrier when that is inside the legal
+	// window; that keeps 399/400/401 MHz all on GP2 div 3 at VCO ~1.2 GHz,
+	// while leaving the full ceiling available for genuinely high UHF.
+	double vco_max = RP1_PLL_VCO_MAX;
+	double three_times_carrier = Frequency * 3.0;
+	if (three_times_carrier < RP1_PLL_VCO_MIN * 2.0)
+		three_times_carrier = RP1_PLL_VCO_MIN * 2.0;
+	if (vco_max > three_times_carrier)
+		vco_max = three_times_carrier;
+
+	// 调频时保留最大 250 kS/s 的双向频偏空间。PLL 反馈整数部分跨界会触发完整重锁。
+	// 优先由 PLL 的两级后分频降低送入 GP2 的频率。
+	auto split = [](uint32_t total, uint32_t &d1, uint32_t &d2, uint32_t &gp) {
+		d1 = d2 = 1;
+		gp = total;
+		for (uint32_t a = 1; a <= 7; ++a)
+			for (uint32_t b = 1; b <= a; ++b)
+				if (total % (a*b) == 0 && a*b > d1*d2) {
+					d1 = a;
+					d2 = b;
+					gp = total / (a*b);
+				}
+	};
+	if (rp1_want_dsm && Frequency >= 20e6) {
+		const double deviation = 125000.0;
+		for (uint32_t g = (uint32_t)floor(vco_max / Frequency); g; --g) {
+			double low = (Frequency - deviation) * g;
+			double high = (Frequency + deviation) * g;
+			if (low < RP1_PLL_VCO_MIN || high > RP1_PLL_VCO_MAX ||
+			    floor(low / xosc_hz) != floor(high / xosc_hz + 0.5 / (1u << 24)))
+				continue;
+			uint32_t d1, d2, gp;
+			split(g, d1, d2, gp);
+			if (!best_vco || gp < best_gp2) {
+				best_vco = Frequency * g;
+				best_d1 = d1;
+				best_d2 = d2;
+				best_gp2 = gp;
+			}
+			if (gp == 1) break;
+		}
+	}
+
 	// First choice: an integer-N solution, i.e. a VCO that is an exact
 	// multiple of the crystal *and* an exact integer multiple of the target.
 	// That keeps the delta-sigma modulator switched off entirely, which is
 	// what removes the fractional spurs either side of the carrier.
-	for (uint32_t fb = (uint32_t)(RP1_PLL_VCO_MAX / xosc_hz);
-	     fb >= (uint32_t)(RP1_PLL_VCO_MIN / xosc_hz) && best_vco == 0; fb--)
+	for (uint32_t fb = (uint32_t)(vco_max / xosc_hz);
+	     fb >= (uint32_t)ceil(RP1_PLL_VCO_MIN / xosc_hz) && best_vco == 0; fb--)
 	{
 		double vco = xosc_hz * (double)fb;
 		double ratio = vco / Frequency;
@@ -474,31 +539,29 @@ int clkgpio::SetRP1VideoPllFrequency(double Frequency)
 			}
 	}
 
-	// Otherwise pick the post-divider chain that puts the VCO as high as
-	// possible in its legal window: the higher the VCO, the finer the
-	// fbdiv_frac step relative to the carrier.
-	for (uint32_t d1 = 1; d1 <= 7 && best_vco == 0; d1++)
+	// 分数反馈优先降低 GP2 的输入频率，同一分频系数选择更高的 VCO。
+	const uint32_t last_d1 = best_vco ? 0 : 7;
+	for (uint32_t d1 = 1; d1 <= last_d1; d1++)
 	{
 		for (uint32_t d2 = 1; d2 <= d1; d2++)
 		{
 			double post = (double)(d1 * d2);
 			// GP2 divider needed to land the VCO in range
 			uint32_t gmin = (uint32_t)ceil(RP1_PLL_VCO_MIN / (Frequency * post));
-			uint32_t gmax = (uint32_t)floor(RP1_PLL_VCO_MAX / (Frequency * post));
+			uint32_t gmax = (uint32_t)floor(vco_max / (Frequency * post));
 			if (gmin < 1)
 				gmin = 1;
 			if (gmax > RP1_GP2_DIV_INT_MAX)
 				gmax = RP1_GP2_DIV_INT_MAX;
 			if (gmin > gmax)
 				continue;
-			// largest GP2 divider in range => highest VCO
-			double vco = Frequency * post * (double)gmax;
-			if (vco > best_vco)
+			double vco = Frequency * post * (double)gmin;
+			if (!best_vco || gmin < best_gp2 || (gmin == best_gp2 && vco > best_vco))
 			{
 				best_vco = vco;
 				best_d1 = d1;
 				best_d2 = d2;
-				best_gp2 = gmax;
+				best_gp2 = gmin;
 			}
 		}
 	}
@@ -508,9 +571,12 @@ int clkgpio::SetRP1VideoPllFrequency(double Frequency)
 		dbg_printf(0, "RP1: %f Hz is outside the pll_video range "
 			      "(%.0f Hz .. %.0f Hz)\n", Frequency,
 			   RP1_PLL_VCO_MIN / (49.0 * RP1_GP2_DIV_INT_MAX),
-			   RP1_PLL_VCO_MAX);
+			   vco_max);
 		return -1;
 	}
+
+	if (best_d1 == 1 && best_d2 == 1 && best_gp2 > 1)
+		split(best_gp2, best_d1, best_d2, best_gp2);
 
 	// VCO = xosc * (fbdiv_int + fbdiv_frac / 2^24)
 	double xosc = xosc_hz;
@@ -536,10 +602,10 @@ int clkgpio::SetRP1VideoPllFrequency(double Frequency)
 	// A fractional-N carrier always carries delta-sigma spurs. Point at the
 	// nearest frequency that can be done integer-N, which is usually only a
 	// few hundred kHz away and is visibly cleaner on a spectrum analyser.
-	if (fbdiv_frac)
+	if (fbdiv_frac && !rp1_want_dsm)
 	{
 		double best_alt = 0;
-		for (uint32_t fb = (uint32_t)(RP1_PLL_VCO_MAX / xosc_hz);
+		for (uint32_t fb = (uint32_t)(vco_max / xosc_hz);
 		     fb >= (uint32_t)(RP1_PLL_VCO_MIN / xosc_hz); fb--)
 		{
 			double vco = xosc_hz * (double)fb;
@@ -566,6 +632,12 @@ int clkgpio::SetRP1VideoPllFrequency(double Frequency)
 	// be handed back untouched (a DPI/DSI panel would need it).
 	if (!rp1_video_saved_valid)
 	{
+		// 内核已有视频时钟用户时拒绝接管。没有调试文件时检查电源状态。
+		FILE *fp = fopen("/sys/kernel/debug/clk/pll_video/clk_enable_count", "r");
+		unsigned users = 0;
+		bool known = fp && fscanf(fp, "%u", &users) == 1;
+		if (fp) fclose(fp);
+		rp1_oe_saved = rp1_reg_read(gpioreg, RP1_GPCLK_OE_CTRL);
 		rp1_video_saved[0] = rp1_reg_read(gpioreg, RP1_PLL_VIDEO_CS);
 		rp1_video_saved[1] = rp1_reg_read(gpioreg, RP1_PLL_VIDEO_PWR);
 		rp1_video_saved[2] = rp1_reg_read(gpioreg, RP1_PLL_VIDEO_FBDIV_INT);
@@ -574,12 +646,13 @@ int clkgpio::SetRP1VideoPllFrequency(double Frequency)
 		rp1_video_saved[5] = rp1_reg_read(gpioreg, RP1_GP2_CTRL);
 		rp1_video_saved[6] = rp1_reg_read(gpioreg, RP1_GP2_DIV_INT);
 		rp1_video_saved[7] = rp1_reg_read(gpioreg, RP1_GP2_DIV_FRAC);
+		if (rp1::video_busy(rp1_video_saved[5], rp1_video_saved[1], known, users))
+		{
+			dbg_printf(0, "RP1: GP2 or pll_video busy\n");
+			return -1;
+		}
 		rp1_video_saved_valid = true;
 	}
-
-	// The low band's generator must go quiet, otherwise GPIO4 keeps emitting
-	// whatever GP0 was last tuned to while the carrier is on GPIO6.
-	StopRP1Gp0();
 
 	// Stop GP2 while the PLL is retuned.
 	rp1_reg_write(gpioreg, RP1_GP2_CTRL,
@@ -604,11 +677,18 @@ int clkgpio::SetRP1VideoPllFrequency(double Frequency)
 	// even for VCO settings that produce nothing like the requested rate.
 	// Correctness comes from the divider search keeping the VCO inside the
 	// measured-good window; this loop is really just settling time.
-	for (int i = 0; i < 1000; i++)
+	int i = 0;
+	for (; i < 1000; i++)
 	{
 		if (rp1_reg_read(gpioreg, RP1_PLL_VIDEO_CS) & RP1_PLL_CS_LOCK)
 			break;
 		usleep(100);
+	}
+	if (i == 1000)
+	{
+		dbg_printf(0, "RP1: pll_video lock timeout\n");
+		disableclk(4);
+		return -1;
 	}
 	usleep(1000);
 
@@ -619,7 +699,7 @@ int clkgpio::SetRP1VideoPllFrequency(double Frequency)
 	rp1_reg_write(gpioreg, RP1_PLL_VIDEO_PRIM, prim);
 	usleep(100);
 
-	// GP2: source pll_video, integer divide, then start it and enable output
+	// 仅启动内部时钟，输出由 enableclk 接通。
 	rp1_reg_write(gpioreg, RP1_GP2_CTRL,
 		      (rp1_reg_read(gpioreg, RP1_GP2_CTRL) & ~RP1_CLK_CTRL_AUXSRC_MASK) | RP1_CLK_GP2_SRC_PLL_VIDEO);
 	rp1_reg_write(gpioreg, RP1_GP2_DIV_INT, best_gp2);
@@ -628,18 +708,20 @@ int clkgpio::SetRP1VideoPllFrequency(double Frequency)
 	rp1_reg_write(gpioreg, RP1_GP2_CTRL,
 		      rp1_reg_read(gpioreg, RP1_GP2_CTRL) | RP1_CLK_CTRL_ENABLE);
 	usleep(100);
-	rp1_reg_write(gpioreg, RP1_GPCLK_OE_CTRL,
-		      rp1_reg_read(gpioreg, RP1_GPCLK_OE_CTRL) | RP1_GPCLK_OE_GP2);
 
 	// remember the plan so SetRP1FrequencyFast() can retune with one write
 	rp1_vco_fbdiv_int = fbdiv_int;
 	rp1_post_div = (double)(best_d1 * best_d2) * (double)best_gp2;
 	rp1_xosc = xosc;
 
-	if (!rp1_video_active)
-		dbg_printf(0, "RP1: %.6f MHz needs pll_video, so the output moves "
-			      "to GPIO%d (pin 31), not GPIO4\n",
+	if (!rp1_video_active) {
+#ifdef RP1_INTERNAL_TEST
+		dbg_printf(0, "RP1: %.6f MHz pll_video, GPIO output disabled\n", Frequency / 1e6);
+#else
+		dbg_printf(0, "RP1: %.6f MHz uses pll_video on GPIO%d (pin 31)\n",
 			   Frequency / 1e6, RP1_GP2_OUT_GPIO);
+#endif
+	}
 	rp1_video_active = true;
 	return 0;
 }
@@ -660,17 +742,23 @@ int clkgpio::SetRP1VideoPllFrequency(double Frequency)
 // receiver.
 void clkgpio::SetRP1Drive(int ma)
 {
+	if (rp1_pad_drive_ma == ma)
+		return;
 	rp1_pad_drive_ma = ma;
 	if (rp1_pad_saved_gpio >= 0)
-		OpenRP1Pad(rp1_pad_saved_gpio);   // re-apply to the live pin
+	{
+		// 只改驱动位，静音期间不得短暂打开输出。
+		unsigned sel = ma >= 12 ? 3 : ma >= 8 ? 2 : ma >= 4 ? 1 : 0;
+		rp1_pad_open_value = (rp1_pad_open_value & ~RP1_PAD_DRIVE_MASK) | (sel << 4);
+		if (rp1_keyed)
+			KeyRP1Carrier(true);
+	}
 }
 
 void clkgpio::OpenRP1Pad(int gpio)
 {
-	if (!rp1_padreg || gpio < 0 || gpio > 27)
+	if (!rp1_padreg || (gpio != 4 && gpio != 6) || rp1_pad_saved_gpio >= 0)
 		return;
-
-	RestoreRP1Pad();   // only one clock pin is ever open at a time
 
 	uint32_t idx = RP1_PAD_REG(gpio);
 	rp1_pad_saved = rp1_reg_read(rp1_padreg, idx);
@@ -683,9 +771,12 @@ void clkgpio::OpenRP1Pad(int gpio)
 	uint32_t pad = rp1_pad_saved;
 	pad &= ~(RP1_PAD_OD | RP1_PAD_IE | RP1_PAD_DRIVE_MASK);
 	pad |= ((uint32_t)dsel << 4) | RP1_PAD_SLEWFAST;
-	rp1_reg_write(rp1_padreg, idx, pad);
+#ifdef RP1_INTERNAL_TEST
+	pad |= RP1_PAD_OD;
+#endif
 	rp1_pad_open_value = pad;
-	dbg_printf(1, "RP1 pad GPIO%d: 0x%02x -> 0x%02x (output on, %d mA, fast slew)\n",
+	KeyRP1Carrier(rp1_keyed);
+	dbg_printf(1, "RP1 pad GPIO%d: 0x%02x -> 0x%02x (%d mA, fast slew)\n",
 		   gpio, rp1_pad_saved, pad, dma[dsel]);
 }
 
@@ -693,23 +784,46 @@ void clkgpio::RestoreRP1Pad()
 {
 	if (!rp1_padreg || rp1_pad_saved_gpio < 0)
 		return;
+	rp1_reg_write(rp1_gpioreg, (RP1_GPIO_CTRL_OFFSET + rp1_pad_saved_gpio * 8) / 4, rp1_ctrl_saved);
 	rp1_reg_write(rp1_padreg, RP1_PAD_REG(rp1_pad_saved_gpio), rp1_pad_saved);
 	rp1_pad_saved_gpio = -1;
 }
 
-// Silence GP0 completely: the high band leaves it alone otherwise, and a stale
-// carrier from an earlier run keeps radiating out of GPIO4.
-void clkgpio::StopRP1Gp0()
+void clkgpio::RestoreRP1Gp0()
 {
+	if (!rp1_gp0_saved_valid)
+		return;
 	rp1_reg_write(gpioreg, RP1_GP0_CTRL,
 		      rp1_reg_read(gpioreg, RP1_GP0_CTRL) & ~RP1_CLK_CTRL_ENABLE);
+	rp1_reg_write(gpioreg, RP1_GP0_DIV_INT, rp1_gp0_saved[1]);
+	rp1_reg_write(gpioreg, RP1_GP0_DIV_FRAC, rp1_gp0_saved[2]);
+	rp1_reg_write(gpioreg, RP1_GP0_CTRL, rp1_gp0_saved[0]);
 	rp1_reg_write(gpioreg, RP1_GPCLK_OE_CTRL,
-		      rp1_reg_read(gpioreg, RP1_GPCLK_OE_CTRL) & ~1);
-	if (rp1_gpioreg)
+		      (rp1_reg_read(gpioreg, RP1_GPCLK_OE_CTRL) & ~1u) | (rp1_oe_saved & 1u));
+	rp1_gp0_saved_valid = false;
+}
+
+// 异常退出后没有原始快照，只断开匹配的输出，不写共享 PLL。
+void clkgpio::StopRP1All()
+{
+	if (!pi_is_rp1 || !gpioreg || !rp1_gpioreg || !rp1_padreg)
+		return;
+
+	for (int pin : {4, RP1_GP2_OUT_GPIO})
 	{
-		int idx = (RP1_GPIO_CTRL_OFFSET + 4 * 8) / 4;
-		rp1_reg_write(rp1_gpioreg, idx,
-			      (rp1_reg_read(rp1_gpioreg, idx) & ~RP1_GPIO_CTRL_FUNCSEL_MASK) | RP1_GPIO_CTRL_FUNCSEL_GPIO);
+		unsigned idx = (RP1_GPIO_CTRL_OFFSET + pin * 8) / 4;
+		unsigned clk = pin == 4 ? RP1_GP0_CTRL : RP1_GP2_CTRL;
+		unsigned mask = pin == 4 ? 1u : RP1_GPCLK_OE_GP2;
+		uint32_t mux = rp1_reg_read(rp1_gpioreg, idx);
+		uint32_t ctrl = rp1_reg_read(gpioreg, clk);
+		uint32_t oe = rp1_reg_read(gpioreg, RP1_GPCLK_OE_CTRL);
+		if (!rp1::matches_clock(pin, mux, ctrl, oe))
+			continue;
+		rp1_reg_write(rp1_padreg, RP1_PAD_REG(pin),
+			      rp1_reg_read(rp1_padreg, RP1_PAD_REG(pin)) | RP1_PAD_OD);
+		rp1_reg_write(gpioreg, RP1_GPCLK_OE_CTRL, oe & ~mask);
+		rp1_reg_write(gpioreg, clk, ctrl & ~RP1_CLK_CTRL_ENABLE);
+		rp1_reg_write(rp1_gpioreg, idx, (mux & ~RP1_GPIO_CTRL_FUNCSEL_MASK) | RP1_GPIO_CTRL_FUNCSEL_GPIO);
 	}
 }
 
@@ -723,6 +837,7 @@ void clkgpio::StopRP1Gp0()
  */
 void clkgpio::KeyRP1Carrier(bool on)
 {
+	rp1_keyed = on;
 	if (!rp1_padreg || rp1_pad_saved_gpio < 0)
 		return;
 	rp1_reg_write(rp1_padreg, RP1_PAD_REG(rp1_pad_saved_gpio),
@@ -739,7 +854,10 @@ void clkgpio::KeyRP1Carrier(bool on)
  */
 bool clkgpio::SetRP1FrequencyFast(double Frequency)
 {
-	if (!rp1_video_active || rp1_xosc <= 0 || Frequency <= 0)
+	if (!rp1_video_active || rp1_xosc <= 0 || !std::isfinite(Frequency) ||
+	    Frequency * rp1_post_div < RP1_PLL_VCO_MIN ||
+	    Frequency * rp1_post_div > RP1_PLL_VCO_MAX ||
+	    rp1_xosc != XOSC_FREQUENCY * RP1PpmFactor())
 		return false;
 
 	double fb = (Frequency * rp1_post_div) / rp1_xosc;
@@ -784,6 +902,9 @@ void clkgpio::RestoreRP1VideoPll()
 	rp1_reg_write(gpioreg, RP1_GP2_DIV_INT, rp1_video_saved[6]);
 	rp1_reg_write(gpioreg, RP1_GP2_DIV_FRAC, rp1_video_saved[7]);
 	rp1_reg_write(gpioreg, RP1_GP2_CTRL, rp1_video_saved[5]);
+	rp1_reg_write(gpioreg, RP1_GPCLK_OE_CTRL,
+		      (rp1_reg_read(gpioreg, RP1_GPCLK_OE_CTRL) & ~RP1_GPCLK_OE_GP2) |
+		      (rp1_oe_saved & RP1_GPCLK_OE_GP2));
 
 	rp1_video_active = false;
 	rp1_video_saved_valid = false;
@@ -815,10 +936,7 @@ uint32_t clkgpio::GetMasterFrac(double Frequency)
 				 
 		}	 
 		uint32_t freqctl = FloatMult * ((double)(1 << 20));
-		int IntMultiply = freqctl >> 20; // Need to be calculated to have a center frequency
-		freqctl &= 0xFFFFF;				 // Fractionnal is 20bits
-		uint32_t FracMultiply = freqctl & 0xFFFFF;
-		return FracMultiply;
+		return freqctl & 0xFFFFF;
 	}
 	else
 		return 0; //Not in Master CLk mode
@@ -840,11 +958,7 @@ int clkgpio::ComputeBestLO(uint64_t Frequency, int Bandwidth)
 	double xtal_freq_recip = 1.0 / XTAL_RATE; // todo PPM correction
 	int best_divider = 0;
 
-	int solution_count = 0;
-	//dbg_printf(1,"carrier:%3.2f ",carrier_freq/1e6);
-	int divider=0, min_int_multiplier, max_int_multiplier, fom, int_multiplier, best_fom = 0;
-	double Multiplier=0.0;
-	best_divider = 0;
+	int divider=0, min_int_multiplier, max_int_multiplier;
 	bool cross_boundary=false;
 
 	
@@ -937,10 +1051,7 @@ int clkgpio::SetCenterFrequency(uint64_t Frequency, int Bandwidth)
 {
 	CentralFrequency = Frequency;
 	if (pi_is_rp1)
-	{
-		SetRP1Frequency(0);
-		return 0;
-	}
+		return SetRP1Frequency(0);
 	if (ModulateFromMasterPLL)
 	{
 		//Choose best PLLDiv and Div
@@ -1037,6 +1148,7 @@ int clkgpio::SetCenterFrequency(uint64_t Frequency, int Bandwidth)
 
 void clkgpio::SetPhase(bool inversed)
 {
+	if (pi_is_rp1) return;
 	uint32_t StateBefore = clkgpio::gpioreg[GPCLK_CNTL];
 	clkgpio::gpioreg[GPCLK_CNTL] = (0x5A << 24) | StateBefore | ((inversed ? 1 : 0) << 8) | 1 << 5;
 	//clkgpio::gpioreg[GPCLK_CNTL_2] = (0x5A << 24) | StateBefore | ((inversed ? 1 : 0) << 8) | 1 << 5;
@@ -1094,6 +1206,7 @@ void clkgpio::SetAdvancedPllMode(bool Advanced)
 
 void clkgpio::SetPLLMasterLoop(int Ki,int Kp,int Ka)
 {
+	if (pi_is_rp1) return;
 		uint32_t ana[4];
 		for (int i = 3; i >= 0; i--)
 		{
@@ -1116,6 +1229,7 @@ void clkgpio::SetPLLMasterLoop(int Ki,int Kp,int Ka)
 
 void clkgpio::print_clock_tree(void)
 {
+	if (pi_is_rp1) return;
 
 	dbg_printf(1,"PLLC_DIG0=%08x\n", gpioreg[(0x1020 / 4)]);
 	dbg_printf(1,"PLLC_DIG1=%08x\n", gpioreg[(0x1024 / 4)]);
@@ -1216,30 +1330,30 @@ void clkgpio::enableclk(int gpio)
 {
 	if (pi_is_rp1)
 	{
-		// In the high band the carrier comes out of GP2, which is only
-		// wired to GPIO6 - whatever pin the caller asked for.
-		if (rp1_video_active)
-			gpio = RP1_GP2_OUT_GPIO;
-		switch (gpio)
-		{
-		case 4: // gpclk0
-		case 5: // gpclk1
-		case 6: // gpclk2
-		{
-			// RP1 GPIO CTRL registers are 8 bytes apart (per-pin pair)
-			int idx = (RP1_GPIO_CTRL_OFFSET + gpio * 8) / 4;
-			uint32_t ctrl = rp1_reg_read(rp1_gpioreg, idx);
-			ctrl &= ~(RP1_GPIO_CTRL_FUNCSEL_MASK | RP1_GPIO_CTRL_OUTOVER_MASK | RP1_GPIO_CTRL_OEOVER_MASK);
-			ctrl |= RP1_GPIO_CTRL_FUNCSEL_ALT0; // func0 = gpclk0/1/2
-			rp1_reg_write(rp1_gpioreg, idx, ctrl);
-			// The mux alone leaves the pin silent - open the pad too.
-			OpenRP1Pad(gpio);
-			break;
-		}
-		default:
-			dbg_printf(1, "RP1: gpio %d has no gpclk output (available 4,5,6)\n", gpio);
-			break;
-		}
+		if ((!rp1_video_active && !rp1_gp0_saved_valid) || rp1_pad_saved_gpio >= 0 ||
+		    (gpio != 4 && !(gpio == 6 && rp1_video_active)))
+			return;
+		gpio = rp1_video_active ? RP1_GP2_OUT_GPIO : 4;
+		int idx = (RP1_GPIO_CTRL_OFFSET + gpio * 8) / 4;
+		rp1_ctrl_saved = rp1_reg_read(rp1_gpioreg, idx);
+#ifdef RP1_INTERNAL_TEST
+		// 内部测试仅访问空闲引脚，保持复用、时钟输出和焊盘输出关闭。
+		if ((rp1_ctrl_saved & RP1_GPIO_CTRL_FUNCSEL_MASK) != 31 ||
+		    (rp1_reg_read(gpioreg, RP1_GPCLK_OE_CTRL) & (rp1_video_active ? RP1_GPCLK_OE_GP2 : 1u)))
+			return;
+		OpenRP1Pad(gpio);
+#else
+		uint32_t ctrl = rp1_ctrl_saved & ~(RP1_GPIO_CTRL_FUNCSEL_MASK |
+			RP1_GPIO_CTRL_OUTOVER_MASK | RP1_GPIO_CTRL_OEOVER_MASK);
+		bool on = rp1_keyed;
+		rp1_keyed = false;
+		OpenRP1Pad(gpio);
+		rp1_reg_write(gpioreg, RP1_GPCLK_OE_CTRL,
+			rp1_reg_read(gpioreg, RP1_GPCLK_OE_CTRL) |
+			(rp1_video_active ? RP1_GPCLK_OE_GP2 : 1u));
+		rp1_reg_write(rp1_gpioreg, idx, ctrl | RP1_GPIO_CTRL_FUNCSEL_ALT0);
+		KeyRP1Carrier(on);
+#endif
 		usleep(100);
 		return;
 	}
@@ -1272,25 +1386,13 @@ void clkgpio::disableclk(int gpio)
 {
 	if (pi_is_rp1)
 	{
-		if (rp1_video_active)
-			gpio = RP1_GP2_OUT_GPIO;
-		if (gpio >= 4 && gpio <= 6 && rp1_gpioreg)
-		{
-			// RP1 GPIO CTRL registers are 8 bytes apart (per-pin pair)
-			int idx = (RP1_GPIO_CTRL_OFFSET + gpio * 8) / 4;
-			rp1_reg_write(rp1_gpioreg, idx,
-				      (rp1_reg_read(rp1_gpioreg, idx) & ~RP1_GPIO_CTRL_FUNCSEL_MASK) | RP1_GPIO_CTRL_FUNCSEL_GPIO);
-			RestoreRP1Pad();
-		}
-		if (gpio == RP1_GP2_OUT_GPIO)
-			RestoreRP1VideoPll();
-		if (gpio == 4)
-		{
-			rp1_reg_write(gpioreg, RP1_GP0_CTRL,
-				      rp1_reg_read(gpioreg, RP1_GP0_CTRL) & ~RP1_CLK_CTRL_ENABLE);
-			rp1_reg_write(gpioreg, RP1_GPCLK_OE_CTRL,
-				      rp1_reg_read(gpioreg, RP1_GPCLK_OE_CTRL) & ~1);
-		}
+		if (gpio != 4 && !(gpio == 6 && rp1_video_active))
+			return;
+		KeyRP1Carrier(false);
+		RestoreRP1VideoPll();
+		RestoreRP1Gp0();
+		RestoreRP1Pad();
+		rp1_keyed = true;
 		return;
 	}
 	gengpio.setmode(gpio, fsel_input);
@@ -1357,6 +1459,7 @@ generalgpio::~generalgpio()
 
 int generalgpio::setmode(uint32_t gpio, uint32_t mode)
 {
+	if (pi_is_rp1) return -1;
 	int reg, shift;
 
 	reg = gpio / 10;
@@ -1398,12 +1501,14 @@ int generalgpio::setpulloff(uint32_t gpio)
 
 pwmgpio::pwmgpio() : gpio(/*GetPeripheralBase() + */PWM_BASE, PWM_LEN)
 {
+	if (pi_is_rp1) return;
 
 	gpioreg[PWM_CTL] = 0;
 }
 
 pwmgpio::~pwmgpio()
 {
+	if (pi_is_rp1) return;
 
 	gpioreg[PWM_CTL] = 0;
 	gpioreg[PWM_DMAC] = 0;
@@ -1411,6 +1516,7 @@ pwmgpio::~pwmgpio()
 
 void pwmgpio::enablepwm(int gpio, int PwmNumber)
 {
+	if (pi_is_rp1) return;
 	if (PwmNumber == 0)
 	{
 		switch (gpio)
@@ -1461,6 +1567,7 @@ void pwmgpio::disablepwm(int gpio)
 
 int pwmgpio::SetPllNumber(int PllNo, int MashType)
 {
+	if (pi_is_rp1) return -1;
 	if (PllNo < 8)
 		pllnumber = PllNo;
 	else
@@ -1483,6 +1590,7 @@ uint64_t pwmgpio::GetPllFrequency(int PllNo)
 
 int pwmgpio::SetFrequency(uint64_t Frequency)
 {
+	if (pi_is_rp1) return -1;
 	Prediv = 32; // Fixe for now , need investigation if not 32 !!!! FixMe !
 	double Freqresult = (double)Pllfrequency / (double)(Frequency * Prediv);
 	uint32_t FreqDivider = (uint32_t)Freqresult;
@@ -1508,6 +1616,7 @@ void pwmgpio::SetMode(int Mode)
 
 int pwmgpio::SetPrediv(int predivisor) //Mode should be only for SYNC or a Data serializer : Todo
 {
+	if (pi_is_rp1) return -1;
 	Prediv = predivisor;
 	if (Prediv > 32)
 	{
@@ -1548,6 +1657,7 @@ int pwmgpio::SetPrediv(int predivisor) //Mode should be only for SYNC or a Data 
 
 pcmgpio::pcmgpio() : gpio(PCM_BASE, PCM_LEN)
 {
+	if (pi_is_rp1) return;
 	gpioreg[PCM_CS_A] = 1; // Disable Rx+Tx, Enable PCM block
 }
 
@@ -1557,6 +1667,7 @@ pcmgpio::~pcmgpio()
 
 int pcmgpio::SetPllNumber(int PllNo, int MashType)
 {
+	if (pi_is_rp1) return -1;
 	if (PllNo < 8)
 		pllnumber = PllNo;
 	else
@@ -1577,6 +1688,7 @@ uint64_t pcmgpio::GetPllFrequency(int PllNo)
 
 int pcmgpio::ComputePrediv(uint64_t Frequency)
 {
+	if (pi_is_rp1) return -1;
 	int prediv = 5;
 	for (prediv = 10; prediv < 1000; prediv++)
 	{
@@ -1592,6 +1704,7 @@ int pcmgpio::ComputePrediv(uint64_t Frequency)
 
 int pcmgpio::SetFrequency(uint64_t Frequency)
 {
+	if (pi_is_rp1) return -1;
 	Prediv = ComputePrediv(Frequency);
 	double Freqresult = (double)Pllfrequency / (double)(Frequency * Prediv);
 	uint32_t FreqDivider = (uint32_t)Freqresult;
@@ -1606,6 +1719,7 @@ int pcmgpio::SetFrequency(uint64_t Frequency)
 
 int pcmgpio::SetPrediv(int predivisor) //Carefull we use a 10 fixe divisor for now : frequency is thus f/10 as a samplerate
 {
+	if (pi_is_rp1) return -1;
 	if (predivisor > 1000)
 	{
 		dbg_printf(1, "PCM prediv should be <1000");
