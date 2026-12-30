@@ -12,14 +12,15 @@
 #include "dsp.h"
 #include <complex>
 #include <time.h>
+#include <sched.h>
 
 /*
  * Raspberry Pi 5 (RP1) burst backends for the narrowband, low-symbol-rate
  * modes: morse, sendook, pocsag, FT8, corel8.
  *
  * These do not use the PIO. The PIO can only make a square wave up to
- * ~25 MHz, whereas these modes want VHF/UHF; so the carrier comes from the
- * clkgpio synthesiser (pll_video above 200 MHz, GP0 below) and the symbols
+ * 20 MHz, whereas these modes want VHF/UHF; so the carrier comes from the
+ * clkgpio synthesiser (pll_video) and the symbols
  * are applied to it directly:
  *
  *   OOK - the pad's OD bit gates the output buffer (one register write)
@@ -39,39 +40,70 @@ class pllburstbase : public clkgpio
 	size_t ramp;
 	int sched_saved_policy;
 	bool sched_raised;
+	struct sched_param saved_param = {};
+	bool ready = false;
+	bool completed = false;
+	double residual_ns = 0;
+	bool StartClock();
+	bool Fail(const char *reason);
+	bool Begin(timespec &deadline);
+	bool Hold(timespec &deadline, double ns);
+	void Envelope(timespec &deadline, double rate, unsigned level);
 
 	void RaisePriority();
 	void RestorePriority();
 	/* Absolute-deadline pacing: sleeps most of the way, then spins. */
-	static void WaitUntil(struct timespec *deadline);
-	static void AddNanos(struct timespec *t, double ns);
+	bool WaitUntil(struct timespec *deadline);
 
 	pllburstbase(uint64_t TuneFrequency, double SymbolRate, size_t Upsample,
 		     float RatioRamp);
 	~pllburstbase();
 };
 
-class pllookburst : public ookbasesender, public pllburstbase
+template<class Base>
+class PllSender : public Base, public pllburstbase
+{
+protected:
+	using pllburstbase::pllburstbase;
+	PllSender(const PllSender &) = delete;
+	PllSender &operator=(const PllSender &) = delete;
+	virtual void Flush() {}
+
+public:
+	bool ok() const override { return ready || completed; }
+	int stop() override
+	{
+		if (ready) Flush();
+		if (ready) {
+			disableclk(4);
+			RestorePriority();
+			completed = ready;
+			ready = false;
+		}
+		return completed ? 0 : -1;
+	}
+	~PllSender() override { stop(); }
+};
+
+class pllookburst : public PllSender<ookbasesender>
 {
 	public:
 	pllookburst(uint64_t TuneFrequency, float SymbolRate, size_t Upsample = 1,
 		    float RatioRamp = 0.0);
-	~pllookburst();
 	void SetSymbols(unsigned char *Symbols, uint32_t Size);
 };
 
 /* 1 us resolution rather than the BCM path's 10 us, since durations are
  * timed directly instead of being rendered into a symbol stream. */
-class pllooktiming : public ooktimingbasesender, public pllburstbase
+class pllooktiming : public PllSender<ooktimingbasesender>
 {
 	public:
 	pllooktiming(uint64_t TuneFrequency, size_t MaxMessageDuration);
-	~pllooktiming();
 	void SendMessage(SampleOOKTiming *TabSymbols, size_t Size);
 };
 
 /*
- * FM for carriers above the PIO's ~25 MHz ceiling.
+ * FM for carriers above the PIO's 20 MHz ceiling.
  *
  * The FM tools feed samples at a nominal 100 kHz even though the underlying
  * signal is far slower (an RTTY symbol is 22 ms, an SSTV pixel a few hundred
@@ -79,7 +111,7 @@ class pllooktiming : public ooktimingbasesender, public pllburstbase
  * a register write. Pacing is still against the sample clock, so the total
  * duration stays exact.
  */
-class pllfmsender : public fmbasesender, public pllburstbase
+class pllfmsender : public PllSender<fmbasesender>
 {
 	private:
 	double samplerate;
@@ -90,7 +122,7 @@ class pllfmsender : public fmbasesender, public pllburstbase
 	bool warned_fast;
 	struct timespec deadline;
 
-	void Flush();
+	void Flush() override;
 	void PushSample(double Frequency);
 	public:
 	pllfmsender(uint64_t TuneFrequency, uint32_t SampleRate);
@@ -99,35 +131,29 @@ class pllfmsender : public fmbasesender, public pllburstbase
 	void SetFrequencySamples(float *sample, size_t Size);
 };
 
-class pllfskburst : public fskbasesender, public pllburstbase
+class pllfskburst : public PllSender<fskbasesender>
 {
 	private:
 	double freqdeviation;
 	bool warned_slow;
 
-	void Retune(double Frequency);
+	bool Retune(double Frequency);
 	public:
 	pllfskburst(uint64_t TuneFrequency, float SymbolRate, float Deviation,
 		    size_t Upsample = 1, float RatioRamp = 0.0);
-	~pllfskburst();
 	void Setppm(double ppm);
 	void SetSymbols(unsigned char *Symbols, uint32_t Size);
 	void SetCenterFrequency(uint64_t Frequency, int Bandwidth);
 };
 
-/* AM above the PIO ceiling. pll_video can only gate the carrier, so this is
- * an OOK envelope - which is exactly what the beacon modes (opera) want. */
-class pllamsender : public ambasesender, public pllburstbase
+// PLL 保持锁定，输出占空比控制带内幅度。
+class pllamsender : public PllSender<ambasesender>
 {
 	private:
 	double samplerate;
-	bool pending_on;
-	double pending_ns;
-	bool run_open;
 	bool started;
 	struct timespec deadline;
 
-	void Flush();
 	void PushSample(float Amplitude);
 	public:
 	pllamsender(uint64_t TuneFrequency, uint32_t SampleRate);
@@ -136,10 +162,8 @@ class pllamsender : public ambasesender, public pllburstbase
 	void SetAmSamples(float *sample, size_t Size);
 };
 
-/* IQ above the PIO ceiling: the same polar decomposition the PIO backend
- * uses (phase derivative -> frequency, envelope -> on/off), but applied to
- * pll_video so it reaches VHF/UHF. Amplitude is still one bit. */
-class plliqsender : public iqbasesender, public pllburstbase
+// PLL 路径按相位差调频，按占空比调幅。
+class plliqsender : public PllSender<iqbasesender>
 {
 	private:
 	double samplerate;
@@ -148,16 +172,19 @@ class plliqsender : public iqbasesender, public pllburstbase
 	bool started;
 	struct timespec deadline;
 
-	void PushSample(double Frequency, bool on);
+	void PushSample(double Frequency, unsigned level);
 	public:
 	plliqsender(uint64_t TuneFrequency, uint32_t SampleRate, int Mode);
-	~plliqsender();
 	void Setppm(double ppm);
 	void SetIQSample(uint32_t Index, std::complex<float> sample, int Harmonic);
 	void SetFreqAmplitudeSample(uint32_t Index, std::complex<float> sample,
 				    int Harmonic);
 	void SetIQSamples(std::complex<float> *sample, size_t Size, int Harmonic);
-	void SetMode(int Mode) { ModeIQ = Mode; }
+	void SetMode(int Mode) {
+		if (!ready) return;
+		if (Mode != 0 && Mode != 1) Fail("invalid IQ mode");
+		else ModeIQ = Mode;
+	}
 	int GetMode() { return ModeIQ; }
 	void Retune(double Frequency, uint32_t SampleRate);
 };

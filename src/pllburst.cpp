@@ -1,4 +1,5 @@
 #include "pllburst.h"
+#include "rp1plan.h"
 #include "util.h"
 #include <stdio.h>
 #include <string.h>
@@ -20,21 +21,58 @@
  * 22 ms RTTY symbol from ~2200 register writes to three. */
 #define MAX_RUN_NS 10000000.0
 
-void pllburstbase::AddNanos(struct timespec *t, double ns)
+bool pllburstbase::Fail(const char *reason)
 {
-	double total = (double)t->tv_nsec + ns;
-	time_t secs = (time_t)floor(total / NS_PER_S);
-	t->tv_sec += secs;
-	t->tv_nsec = (long)llround(total - (double)secs * NS_PER_S);
-	if (t->tv_nsec >= 1000000000L)
-	{
-		t->tv_nsec -= 1000000000L;
-		t->tv_sec += 1;
-	}
+	ready = false;
+	if (pi_is_rp1)
+		disableclk(4);
+	RestorePriority();
+	fprintf(stderr, "pllburst: %s\n", reason);
+	return false;
 }
 
-void pllburstbase::WaitUntil(struct timespec *deadline)
+bool pllburstbase::StartClock()
 {
+	if (!tunefreq || tunefreq > RP1_PLL_VCO_MAX ||
+	    !std::isfinite(subsamplerate) || subsamplerate <= 0 ||
+	    subsamplerate > NS_PER_S || NS_PER_S / subsamplerate > 9e18)
+		return Fail("invalid frequency or rate");
+	if (!InitRP1Sender())
+		return Fail("RP1 registers unavailable");
+	SetAdvancedPllMode(true);
+	SetRP1ModulationMode(true);
+	KeyRP1Carrier(false);
+	if (clkgpio::SetCenterFrequency(tunefreq, 0) < 0)
+		return Fail("clock setup failed");
+	enableclk(4);
+	if (rp1_pad_saved_gpio < 0)
+		return Fail("clock output unavailable");
+	ready = true;
+	return true;
+}
+
+bool pllburstbase::Begin(timespec &deadline)
+{
+	if (!ready) return false;
+	RaisePriority();
+	residual_ns = 0;
+	if (clock_gettime(CLOCK_MONOTONIC, &deadline))
+		return Fail(strerror(errno));
+	return true;
+}
+
+bool pllburstbase::Hold(timespec &deadline, double ns)
+{
+	if (!rp1::advance(deadline, ns, residual_ns))
+		return Fail("invalid duration");
+	return WaitUntil(&deadline);
+}
+
+bool pllburstbase::WaitUntil(struct timespec *deadline)
+{
+	struct timespec now;
+	if (clock_gettime(CLOCK_MONOTONIC, &now))
+		return Fail(strerror(errno));
 	struct timespec sleep_to = *deadline;
 	if (sleep_to.tv_nsec >= SPIN_MARGIN_NS)
 	{
@@ -45,21 +83,33 @@ void pllburstbase::WaitUntil(struct timespec *deadline)
 		sleep_to.tv_sec -= 1;
 		sleep_to.tv_nsec += 1000000000L - SPIN_MARGIN_NS;
 	}
-	clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &sleep_to, NULL);
-
-	struct timespec now;
-	do
+	// 短采样周期已进入忙等区间，避免为过期的时间点调用内核。
+	if (now.tv_sec < sleep_to.tv_sec ||
+	    (now.tv_sec == sleep_to.tv_sec && now.tv_nsec < sleep_to.tv_nsec))
 	{
-		clock_gettime(CLOCK_MONOTONIC, &now);
-	} while (now.tv_sec < deadline->tv_sec ||
-		 (now.tv_sec == deadline->tv_sec && now.tv_nsec < deadline->tv_nsec));
+		int error;
+		do {
+			error = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &sleep_to, NULL);
+		} while (error == EINTR);
+		if (error) return Fail(strerror(error));
+	}
+	while (now.tv_sec < deadline->tv_sec ||
+	       (now.tv_sec == deadline->tv_sec && now.tv_nsec < deadline->tv_nsec))
+	{
+		if (clock_gettime(CLOCK_MONOTONIC, &now))
+			return Fail(strerror(errno));
+	}
+	return true;
 }
 
 void pllburstbase::RaisePriority()
 {
+	if (sched_raised) return;
 	struct sched_param sp;
 	memset(&sp, 0, sizeof(sp));
 	sched_saved_policy = sched_getscheduler(0);
+	if (sched_saved_policy < 0 || sched_getparam(0, &saved_param))
+		return;
 	sp.sched_priority = 50;
 	if (sched_setscheduler(0, SCHED_FIFO, &sp) == 0)
 	{
@@ -76,21 +126,24 @@ void pllburstbase::RestorePriority()
 {
 	if (!sched_raised)
 		return;
-	struct sched_param sp;
-	memset(&sp, 0, sizeof(sp));
-	sched_setscheduler(0, sched_saved_policy < 0 ? SCHED_OTHER : sched_saved_policy, &sp);
+	if (sched_setscheduler(0, sched_saved_policy, &saved_param))
+	{
+		perror("pllburst: restore scheduler");
+		if (ready) disableclk(4);
+		ready = false;
+		return;
+	}
 	sched_raised = false;
 }
 
 pllburstbase::pllburstbase(uint64_t TuneFrequency, double SymbolRate,
 			   size_t Upsample, float RatioRamp)
-	: tunefreq(TuneFrequency), upsample(Upsample ? Upsample : 1),
+	: clkgpio(Deferred{}), tunefreq(TuneFrequency), upsample(Upsample ? Upsample : 1),
 	  sched_saved_policy(-1), sched_raised(false)
 {
 	subsamplerate = SymbolRate * (double)upsample;
-	ramp = (size_t)((double)upsample * RatioRamp);
-	if (ramp > upsample)
-		ramp = upsample;
+	ramp = !(RatioRamp > 0) ? 0 : RatioRamp >= 1 ? upsample :
+		(size_t)((double)upsample * RatioRamp);
 }
 
 pllburstbase::~pllburstbase()
@@ -102,41 +155,30 @@ pllburstbase::~pllburstbase()
 
 pllookburst::pllookburst(uint64_t TuneFrequency, float SymbolRate,
 			 size_t Upsample, float RatioRamp)
-	: pllburstbase(TuneFrequency, SymbolRate, Upsample, RatioRamp)
+	: PllSender(TuneFrequency, SymbolRate, Upsample, RatioRamp)
 {
-	clkgpio::SetAdvancedPllMode(true);
-	clkgpio::SetCenterFrequency(TuneFrequency, 0);
-	clkgpio::SetFrequency(0);
-	clkgpio::enableclk(4);        // redirected to GPIO6 in the high band
-	clkgpio::KeyRP1Carrier(false);
+	if (!StartClock()) return;
 	dbg_printf(1, "pllookburst: %.0f Hz carrier, %.3f symbols/s\n",
 		   (double)TuneFrequency, subsamplerate / (double)upsample);
 }
 
-pllookburst::~pllookburst()
-{
-	clkgpio::KeyRP1Carrier(false);
-	clkgpio::disableclk(4);
-}
-
 void pllookburst::SetSymbols(unsigned char *Symbols, uint32_t Size)
 {
-	if (Size == 0)
+	if (!ready || Size == 0)
 		return;
+	if (!Symbols) { Fail("missing OOK symbols"); return; }
 
 	/* One symbol lasts `upsample` sub-samples; OOK has nothing to ramp, so
 	 * emit one keying event per symbol and hold it for the whole period. */
 	double symbol_ns = NS_PER_S * (double)upsample / subsamplerate;
 
-	RaisePriority();
 	struct timespec deadline;
-	clock_gettime(CLOCK_MONOTONIC, &deadline);
+	if (!Begin(deadline)) return;
 
 	for (uint32_t i = 0; i < Size; i++)
 	{
 		clkgpio::KeyRP1Carrier(Symbols[i] != 0);
-		AddNanos(&deadline, symbol_ns);
-		WaitUntil(&deadline);
+		if (!Hold(deadline, symbol_ns)) return;
 	}
 	clkgpio::KeyRP1Carrier(false);
 	RestorePriority();
@@ -145,37 +187,26 @@ void pllookburst::SetSymbols(unsigned char *Symbols, uint32_t Size)
 //************************** OOK (timed) **************************
 
 pllooktiming::pllooktiming(uint64_t TuneFrequency, size_t MaxMessageDuration)
-	: pllburstbase(TuneFrequency, 1e5, 1, 0.0)
+	: PllSender(TuneFrequency, 1e5, 1, 0.0)
 {
 	(void)MaxMessageDuration;   // durations are timed directly, nothing to render
-	clkgpio::SetAdvancedPllMode(true);
-	clkgpio::SetCenterFrequency(TuneFrequency, 0);
-	clkgpio::SetFrequency(0);
-	clkgpio::enableclk(4);
-	clkgpio::KeyRP1Carrier(false);
+	if (!StartClock()) return;
 	dbg_printf(1, "pllooktiming: %.0f Hz carrier\n", (double)TuneFrequency);
-}
-
-pllooktiming::~pllooktiming()
-{
-	clkgpio::KeyRP1Carrier(false);
-	clkgpio::disableclk(4);
 }
 
 void pllooktiming::SendMessage(SampleOOKTiming *TabSymbols, size_t Size)
 {
-	if (Size == 0)
+	if (!ready || Size == 0)
 		return;
+	if (!TabSymbols) { Fail("missing timed OOK symbols"); return; }
 
-	RaisePriority();
 	struct timespec deadline;
-	clock_gettime(CLOCK_MONOTONIC, &deadline);
+	if (!Begin(deadline)) return;
 
 	for (size_t i = 0; i < Size; i++)
 	{
 		clkgpio::KeyRP1Carrier(TabSymbols[i].value != 0);
-		AddNanos(&deadline, 1000.0 * (double)TabSymbols[i].duration);
-		WaitUntil(&deadline);
+		if (!Hold(deadline, 1000.0 * TabSymbols[i].duration)) return;
 	}
 	clkgpio::KeyRP1Carrier(false);
 	RestorePriority();
@@ -185,60 +216,50 @@ void pllooktiming::SendMessage(SampleOOKTiming *TabSymbols, size_t Size)
 
 pllfskburst::pllfskburst(uint64_t TuneFrequency, float SymbolRate,
 			 float Deviation, size_t Upsample, float RatioRamp)
-	: pllburstbase(TuneFrequency, SymbolRate, Upsample, RatioRamp),
+	: PllSender(TuneFrequency, SymbolRate, Upsample, RatioRamp),
 	  freqdeviation(Deviation), warned_slow(false)
 {
-	clkgpio::SetAdvancedPllMode(true);
-	// Keep the delta-sigma modulator alive even if the plan comes out
-	// integer-N, otherwise the fbdiv_frac writes below do nothing.
-	clkgpio::SetRP1ModulationMode(true);
-	clkgpio::SetCenterFrequency(TuneFrequency, Deviation * 10);
-	clkgpio::SetFrequency(0);
-	clkgpio::enableclk(4);
-	clkgpio::KeyRP1Carrier(false);
+	if (!std::isfinite(Deviation)) { Fail("invalid FSK deviation"); return; }
+	if (!StartClock()) return;
 	dbg_printf(1, "pllfskburst: %.0f Hz carrier, %.3f symbols/s, "
 		      "deviation %.3f Hz, upsample %zu, ramp %zu\n",
 		   (double)TuneFrequency, subsamplerate / (double)upsample,
 		   (double)Deviation, upsample, ramp);
 }
 
-pllfskburst::~pllfskburst()
-{
-	clkgpio::KeyRP1Carrier(false);
-	clkgpio::disableclk(4);
-}
-
 void pllfskburst::Setppm(double ppm)
 {
+	if (!ready) return;
+	if (!(fabs(ppm) <= 500000)) { Fail("invalid FSK ppm"); return; }
 	clkgpio::Setppm(ppm);
 }
 
-void pllfskburst::Retune(double Frequency)
+bool pllfskburst::Retune(double Frequency)
 {
 	// One register write while the PLL stays locked. Only if the target has
 	// walked outside the current VCO integer do we pay for a full retune -
 	// which for these deviations essentially never happens.
 	if (clkgpio::SetRP1FrequencyFast(Frequency))
-		return;
+		return true;
 	if (!warned_slow)
 	{
 		dbg_printf(1, "pllfskburst: deviation crosses a VCO step, falling "
 			      "back to full retunes\n");
 		warned_slow = true;
 	}
-	clkgpio::SetFrequency(Frequency - (double)tunefreq);
+	return clkgpio::SetFrequency(Frequency - (double)tunefreq) == 0 || Fail("FSK retune failed");
 }
 
 void pllfskburst::SetSymbols(unsigned char *Symbols, uint32_t Size)
 {
-	if (Size == 0)
+	if (!ready || Size == 0)
 		return;
+	if (!Symbols) { Fail("missing FSK symbols"); return; }
 
 	double sub_ns = NS_PER_S / subsamplerate;
 
-	RaisePriority();
 	struct timespec deadline;
-	clock_gettime(CLOCK_MONOTONIC, &deadline);
+	if (!Begin(deadline)) return;
 
 	clkgpio::KeyRP1Carrier(true);
 	for (uint32_t i = 0; i < Size; i++)
@@ -257,9 +278,7 @@ void pllfskburst::SetSymbols(unsigned char *Symbols, uint32_t Size)
 			if (ramp && j >= upsample - ramp)
 				f = f0 + (f1 - f0) * (double)(j - (upsample - ramp)) /
 					 (double)ramp;
-			Retune(f);
-			AddNanos(&deadline, sub_ns);
-			WaitUntil(&deadline);
+			if (!Retune(f) || !Hold(deadline, sub_ns)) return;
 		}
 	}
 	clkgpio::KeyRP1Carrier(false);
@@ -269,15 +288,11 @@ void pllfskburst::SetSymbols(unsigned char *Symbols, uint32_t Size)
 //****************************** FM (paced) ******************************
 
 pllfmsender::pllfmsender(uint64_t TuneFrequency, uint32_t SampleRate)
-	: pllburstbase(TuneFrequency, SampleRate, 1, 0.0),
+	: PllSender(TuneFrequency, SampleRate, 1, 0.0),
 	  samplerate(SampleRate ? SampleRate : 1), pending_freq(0), pending_ns(0),
 	  run_open(false), started(false), warned_fast(false)
 {
-	clkgpio::SetAdvancedPllMode(true);
-	clkgpio::SetRP1ModulationMode(true);
-	clkgpio::SetCenterFrequency(TuneFrequency, SampleRate);
-	clkgpio::SetFrequency(0);
-	clkgpio::enableclk(4);
+	if (!StartClock()) return;
 	dbg_printf(1, "pllfmsender: %.0f Hz carrier, %.0f samples/s "
 		      "(runs of equal samples are coalesced)\n",
 		   (double)TuneFrequency, samplerate);
@@ -285,34 +300,39 @@ pllfmsender::pllfmsender(uint64_t TuneFrequency, uint32_t SampleRate)
 
 pllfmsender::~pllfmsender()
 {
-	Flush();
-	clkgpio::KeyRP1Carrier(false);
-	clkgpio::disableclk(4);
+	stop();
 }
 
 // Emit the run accumulated so far: one retune, then hold for its whole length.
 void pllfmsender::Flush()
 {
-	if (!run_open)
+	if (!ready || !run_open)
 		return;
-	if (!clkgpio::SetRP1FrequencyFast(pending_freq))
-		clkgpio::SetFrequency(pending_freq - (double)tunefreq);
-	AddNanos(&deadline, pending_ns);
-	WaitUntil(&deadline);
+	if (!clkgpio::SetRP1FrequencyFast(pending_freq) &&
+	    clkgpio::SetFrequency(pending_freq - (double)tunefreq) < 0)
+	{
+		Fail("FM retune failed");
+		return;
+	}
+	// 首批可能一直缓存在调用方结束前，首次实际输出时才开始计时。
+	if (!started) {
+		if (!Begin(deadline)) return;
+		started = true;
+	}
+	clkgpio::KeyRP1Carrier(true);
+	Hold(deadline, pending_ns);
 	run_open = false;
 	pending_ns = 0;
 }
 
 void pllfmsender::PushSample(double Frequency)
 {
-	if (!started)
+	if (!ready) return;
+	if (!std::isfinite(Frequency) || Frequency <= 0 || Frequency > RP1_PLL_VCO_MAX)
 	{
-		RaisePriority();
-		clock_gettime(CLOCK_MONOTONIC, &deadline);
-		clkgpio::KeyRP1Carrier(true);
-		started = true;
+		Fail("invalid FM frequency");
+		return;
 	}
-
 	double sample_ns = NS_PER_S / samplerate;
 
 	if (run_open && Frequency == pending_freq)
@@ -323,6 +343,7 @@ void pllfmsender::PushSample(double Frequency)
 		return;
 	}
 	Flush();
+	if (!ready) return;
 	pending_freq = Frequency;
 	pending_ns = sample_ns;
 	run_open = true;
@@ -344,73 +365,66 @@ void pllfmsender::SetFrequencySample(uint32_t Index, float Frequency)
 
 void pllfmsender::SetFrequencySamples(float *sample, size_t Size)
 {
-	for (size_t i = 0; i < Size; i++)
+	if (ready && Size && !sample) { Fail("missing FM samples"); return; }
+	for (size_t i = 0; ready && i < Size; i++)
 		PushSample((double)tunefreq + sample[i]);
 }
 
 void pllfskburst::SetCenterFrequency(uint64_t Frequency, int Bandwidth)
 {
-	tunefreq = Frequency;
-	clkgpio::SetCenterFrequency(Frequency, Bandwidth);
-	clkgpio::SetFrequency(0);
+	if (!ready) return;
+	if (clkgpio::SetCenterFrequency(Frequency, Bandwidth) < 0)
+		Fail("FSK center frequency failed");
+	else
+		tunefreq = Frequency;
 }
 
-//****************************** AM (keyed) ******************************
+// 将导通区间放在采样周期中央。低采样率时细分周期，保持开关频率在音频带外。
+void pllburstbase::Envelope(timespec &deadline, double rate, unsigned level)
+{
+	double ns = NS_PER_S / rate;
+	if (!level || level == 8) {
+		if (rp1_keyed != (level != 0)) KeyRP1Carrier(level != 0);
+		Hold(deadline, ns);
+		return;
+	}
+	unsigned cycles = unsigned(std::ceil(48000.0 / rate));
+	double period = ns / cycles;
+	double on = period * level / 8;
+	double side = (period - on) / 2;
+	if (rp1_keyed) KeyRP1Carrier(false);
+	for (unsigned i = 0; ready && i < cycles; ++i) {
+		if (!Hold(deadline, side)) return;
+		KeyRP1Carrier(true);
+		if (!Hold(deadline, on)) return;
+		KeyRP1Carrier(false);
+		if (!Hold(deadline, side)) return;
+	}
+}
 
 pllamsender::pllamsender(uint64_t TuneFrequency, uint32_t SampleRate)
-	: pllburstbase(TuneFrequency, SampleRate, 1, 0.0),
-	  samplerate(SampleRate ? SampleRate : 1), pending_on(false),
-	  pending_ns(0), run_open(false), started(false)
+	: PllSender(TuneFrequency, SampleRate, 1, 0.0),
+	  samplerate(SampleRate), started(false)
 {
-	clkgpio::SetAdvancedPllMode(true);
-	clkgpio::SetCenterFrequency(TuneFrequency, 0);
-	clkgpio::SetFrequency(0);
-	clkgpio::enableclk(4);
-	clkgpio::KeyRP1Carrier(false);
-	dbg_printf(1, "pllamsender: %.0f Hz carrier, %.0f samples/s (OOK envelope)\n",
+	if (!StartClock()) return;
+	dbg_printf(1, "pllamsender: %.0f Hz carrier, %.0f samples/s (PWM)\n",
 		   (double)TuneFrequency, samplerate);
 }
 
 pllamsender::~pllamsender()
 {
-	Flush();
-	clkgpio::KeyRP1Carrier(false);
-	clkgpio::disableclk(4);
-}
-
-void pllamsender::Flush()
-{
-	if (!run_open)
-		return;
-	clkgpio::KeyRP1Carrier(pending_on);
-	AddNanos(&deadline, pending_ns);
-	WaitUntil(&deadline);
-	run_open = false;
-	pending_ns = 0;
+	stop();
 }
 
 void pllamsender::PushSample(float Amplitude)
 {
-	if (!started)
-	{
-		RaisePriority();
-		clock_gettime(CLOCK_MONOTONIC, &deadline);
+	if (!ready) return;
+	if (!std::isfinite(Amplitude)) { Fail("invalid AM amplitude"); return; }
+	if (!started) {
+		if (!Begin(deadline)) return;
 		started = true;
 	}
-	bool on = (fabsf(Amplitude) > 0.01f);
-	double sample_ns = NS_PER_S / samplerate;
-
-	if (run_open && on == pending_on)
-	{
-		pending_ns += sample_ns;
-		if (pending_ns >= MAX_RUN_NS)
-			Flush();
-		return;
-	}
-	Flush();
-	pending_on = on;
-	pending_ns = sample_ns;
-	run_open = true;
+	Envelope(deadline, samplerate, rp1::am_level(Amplitude));
 }
 
 void pllamsender::SetAmSample(uint32_t Index, float Amplitude)
@@ -421,70 +435,88 @@ void pllamsender::SetAmSample(uint32_t Index, float Amplitude)
 
 void pllamsender::SetAmSamples(float *sample, size_t Size)
 {
-	for (size_t i = 0; i < Size; i++)
+	if (ready && Size && !sample) { Fail("missing AM samples"); return; }
+	for (size_t i = 0; ready && i < Size; i++)
 		PushSample(sample[i]);
 }
 
 //****************************** IQ (polar) ******************************
 
 plliqsender::plliqsender(uint64_t TuneFrequency, uint32_t SampleRate, int Mode)
-	: pllburstbase(TuneFrequency, SampleRate, 1, 0.0),
+	: PllSender(TuneFrequency, SampleRate, 1, 0.0),
 	  samplerate(SampleRate ? SampleRate : 1), mydsp(SampleRate),
 	  ModeIQ(Mode), started(false)
 {
-	clkgpio::SetAdvancedPllMode(true);
-	clkgpio::SetRP1ModulationMode(true);
-	clkgpio::SetCenterFrequency(TuneFrequency, SampleRate);
-	clkgpio::SetFrequency(0);
-	clkgpio::enableclk(4);
-	clkgpio::KeyRP1Carrier(false);
+	if (Mode != 0 && Mode != 1) { Fail("invalid IQ mode"); return; }
+	if (!StartClock()) return;
 	dbg_printf(1, "plliqsender: %.0f Hz carrier, %.0f samples/s, mode %d "
-		      "(polar: PLL frequency + keyed envelope)\n",
+		      "(polar: PLL frequency + PWM)\n",
 		   (double)TuneFrequency, samplerate, ModeIQ);
-}
-
-plliqsender::~plliqsender()
-{
-	clkgpio::KeyRP1Carrier(false);
-	clkgpio::disableclk(4);
 }
 
 void plliqsender::Setppm(double ppm)
 {
+	if (!ready) return;
+	if (!(fabs(ppm) <= 500000)) { Fail("invalid IQ ppm"); return; }
 	clkgpio::Setppm(ppm);
 }
 
 void plliqsender::Retune(double Frequency, uint32_t SR)
 {
+	if (!ready) return;
+	KeyRP1Carrier(false);
+	if (!std::isfinite(Frequency) || Frequency < 1 || Frequency > RP1_PLL_VCO_MAX ||
+	    SR > NS_PER_S || clkgpio::SetCenterFrequency((uint64_t)Frequency, 0) < 0)
+	{
+		Fail("IQ center frequency failed");
+		return;
+	}
 	tunefreq = (uint64_t)Frequency;
 	if (SR)
 		samplerate = SR;
-	clkgpio::SetCenterFrequency((uint64_t)Frequency, (int)samplerate);
-	clkgpio::SetFrequency(0);
+	mydsp = dsp(samplerate);
+	started = false;
+	RestorePriority();
 }
 
-void plliqsender::PushSample(double Frequency, bool on)
+void plliqsender::PushSample(double Frequency, unsigned level)
 {
+	if (!ready) return;
+	if (!std::isfinite(Frequency) || Frequency <= 0 || Frequency > RP1_PLL_VCO_MAX)
+	{
+		Fail("invalid IQ frequency");
+		return;
+	}
 	if (!started)
 	{
-		RaisePriority();
-		clock_gettime(CLOCK_MONOTONIC, &deadline);
+		if (!Begin(deadline)) return;
 		started = true;
 	}
-	if (!clkgpio::SetRP1FrequencyFast(Frequency))
-		clkgpio::SetFrequency(Frequency - (double)tunefreq);
-	clkgpio::KeyRP1Carrier(on);
-	AddNanos(&deadline, NS_PER_S / samplerate);
-	WaitUntil(&deadline);
+	if (level)
+	{
+		if (!SetRP1FrequencyFast(Frequency) && SetFrequency(Frequency - (double)tunefreq) < 0)
+		{
+			Fail("IQ retune failed");
+			return;
+		}
+	}
+	Envelope(deadline, samplerate, level);
 }
 
 void plliqsender::SetIQSample(uint32_t Index, std::complex<float> sample,
 			      int Harmonic)
 {
 	(void)Index;
+	if (!ready) return;
+	if (Harmonic <= 0 || !std::isfinite(sample.real()) || !std::isfinite(sample.imag()))
+	{
+		Fail("invalid IQ sample");
+		return;
+	}
 	mydsp.pushsample(sample);
+	if (!std::isfinite(mydsp.amplitude)) { Fail("invalid IQ envelope"); return; }
 	PushSample((double)tunefreq + mydsp.frequency / Harmonic,
-		   fabs(mydsp.amplitude) >= 0.125);
+		   rp1::iq_level(mydsp.amplitude));
 }
 
 void plliqsender::SetFreqAmplitudeSample(uint32_t Index,
@@ -492,14 +524,19 @@ void plliqsender::SetFreqAmplitudeSample(uint32_t Index,
 					 int Harmonic)
 {
 	(void)Index;
-	PushSample((double)tunefreq + sample.real() / Harmonic,
-		   roundf(sample.imag()) >= 1.0f);
+	if (!ready) return;
+	if (Harmonic <= 0 || !std::isfinite(sample.real()) || !std::isfinite(sample.imag()))
+		Fail("invalid frequency/amplitude sample");
+	else
+		PushSample((double)tunefreq + sample.real() / Harmonic,
+			   rp1::spectrum_level(sample.imag()));
 }
 
 void plliqsender::SetIQSamples(std::complex<float> *sample, size_t Size,
 			       int Harmonic)
 {
-	for (size_t i = 0; i < Size; i++)
+	if (ready && Size && !sample) { Fail("missing IQ samples"); return; }
+	for (size_t i = 0; ready && i < Size; i++)
 	{
 		if (ModeIQ == 0)
 			SetIQSample((uint32_t)i, sample[i], Harmonic);
