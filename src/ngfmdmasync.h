@@ -15,6 +15,7 @@ class ngfmdmasync:public fmbasesender,public bufferdma,public clkgpio,public pwm
 	public:
 	ngfmdmasync(uint64_t TuneFrequency,uint32_t SR,int Channel,uint32_t FifoSize,bool UsePwm=false);
 	~ngfmdmasync();
+	void Setppm(double ppm) override { clkgpio::Setppm(ppm); }
 	void SetDmaAlgo();
 	
 	void SetPhase(bool inversed);

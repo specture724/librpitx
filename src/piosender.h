@@ -16,6 +16,7 @@ class PioSender : public Base
 	PhaseWord bits;
 	uint32_t phase = 0;
 	uint64_t residual = 0;
+	double clock_factor = 1;
 	size_t used = 0;
 	bool enabled = false;
 	bool stopped = false;
@@ -124,14 +125,14 @@ protected:
 	{
 		if (!hdl.ok) return;
 		if (hdl.frame_words == 1) {
-			const double speed = 2 * PIO_RP1_CLOCK_HZ / divider_x2;
+			const double speed = 2 * PIO_RP1_CLOCK_HZ / divider_x2 * clock_factor;
 			if (!(hz > 0 && hz <= RPITX_PIO_MAX_CARRIER && hz < speed/2) || !rate || level > 8)
 				return fail("unsupported serial frequency or sample rate");
 			serial(uint32_t(std::llround(hz * 4294967296.0 / speed)), 0, rate, level);
 			return;
 		}
 		uint32_t p, x;
-		if (!timing.encode(hz, rate, wave, p, x))
+		if (!timing.encode(hz / clock_factor, rate, wave, p, x))
 			return fail("unsupported frequency or sample rate");
 		// 驱动单次 DMA 等待上限为一秒，长样本提前按整帧分批。
 		if (batch_ns + timing.sample_ns > 500000000) flush();
@@ -142,6 +143,11 @@ protected:
 	}
 
 public:
+	void Setppm(double ppm)
+	{
+		if (!(std::fabs(ppm) <= 500000)) return fail("invalid PIO ppm");
+		clock_factor = 1 - ppm * 1e-6;
+	}
 	bool ok() const override { return stopped ? success : hdl.ok != 0; }
 
 	int stop() override

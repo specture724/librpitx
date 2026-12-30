@@ -70,6 +70,13 @@ protected:
 	virtual void Flush() {}
 
 public:
+	void Setppm(double ppm)
+	{
+		if (!ready) return;
+		if (!(std::fabs(ppm) <= 500000)) { Fail("invalid PLL ppm"); return; }
+		clkgpio::Setppm(ppm);
+		if (clkgpio::SetCenterFrequency(tunefreq, 0) < 0) Fail("PLL correction failed");
+	}
 	bool ok() const override { return ready || completed; }
 	int stop() override
 	{

@@ -8,11 +8,6 @@ pioiqdmasync::pioiqdmasync(uint64_t hz, uint32_t rate, int, uint32_t, int mode)
 		fail("IQ initialization failed");
 }
 
-void pioiqdmasync::Setppm(double ppm)
-{
-	if (ppm != 0) fail("fixed PIO clock does not support ppm trim");
-}
-
 void pioiqdmasync::SetIQSample(uint32_t, std::complex<float> sample, int harmonic)
 {
 	if (!hdl.ok) return;

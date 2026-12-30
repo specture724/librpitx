@@ -17,6 +17,11 @@ class amdmasync:public ambasesender,public bufferdma,public clkgpio,public pwmgp
 	public:
 	amdmasync(uint64_t TuneFrequency,uint32_t SR,int Channel,uint32_t FifoSize);
 	~amdmasync();
+	void Setppm(double ppm) override
+	{
+		clkgpio::Setppm(ppm);
+		clkgpio::SetFrequency(0);
+	}
 	int stop() override { return dma::stop(); }
 	void SetDmaAlgo();
 		

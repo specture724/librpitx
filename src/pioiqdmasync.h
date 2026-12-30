@@ -21,7 +21,6 @@ class pioiqdmasync:public rp1::PioSender<iqbasesender, 252>
 	public:
 	pioiqdmasync(uint64_t TuneFrequency, uint32_t SR, int Channel,
 		     uint32_t FifoSize, int Mode);
-	void Setppm(double ppm);
 	void SetIQSample(uint32_t Index, std::complex<float> sample, int Harmonic);
 	void SetFreqAmplitudeSample(uint32_t Index, std::complex<float> sample,
 				    int Harmonic);
