@@ -11,15 +11,15 @@ constexpr int samples = 12001;
 constexpr int rate = 48000;
 
 template<class Sender, class Feed>
-void measure(const char *mode, Sender &sender, Feed feed)
+void measure(const char *mode, Sender &sender, Feed feed, int count = samples, int hz = rate)
 {
 	if (!sender.ok()) std::exit(1);
 	auto start = Clock::now();
-	for (int i = 0; i < samples; ++i) feed(i);
+	for (int i = 0; i < count; ++i) feed(i);
 	if (sender.stop() || sender.stop() || !sender.ok()) std::exit(1);
 	double elapsed = std::chrono::duration<double>(Clock::now() - start).count();
-	double target = double(samples) / rate;
-	printf("%s: %d samples, %.6f s, expected %.6f s\n", mode, samples, elapsed, target);
+	double target = double(count) / hz;
+	printf("%s: %d samples, %.6f s, expected %.6f s\n", mode, count, elapsed, target);
 	if (elapsed < target * 0.99 || elapsed > target * 1.05) std::exit(1);
 }
 
@@ -44,6 +44,8 @@ int main()
 	measure("IQ", iq, [&](int i){ iq.SetIQSample(i, std::polar(1.f, i * 0.1f), 1); });
 	piophasedmasync phase(25000000, rate, 4, 0, 0);
 	measure("QPSK", phase, [&](int i){ int p = i % 12 - 4; phase.SetPhaseSamples(&p, 1); });
+	piophasedmasync packed(15000000, 500000, 4, 0, 0);
+	measure("QPSK packed", packed, [&](int i){ packed.SetPhaseSamples(&i, 1); }, 125003, 500000);
 	// 已提交的批次在输入异常时仍需结束，随后应当能够重新申请状态机。
 	piofmdmasync partial(50000, rate, 0, 0);
 	if (!partial.ok()) return 1;

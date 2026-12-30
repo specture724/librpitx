@@ -62,7 +62,12 @@ int pio_rp1_close(pio_rp1_t *h);
  * pattern shifts its phase. `serial_hz` is carrier * phases.
  * Returns the serial rate actually programmed, or < 0 on failure. */
 double pio_rp1_setup_phase(pio_rp1_t *h, double serial_hz, int gpio);
-double pio_rp1_setup_dvb(pio_rp1_t *h, double serial_hz, int gpio);
+typedef struct {
+	unsigned steps, repeats;
+	uint8_t delay[12];
+} pio_repeat_t;
+
+double pio_rp1_setup_dvb(pio_rp1_t *h, double serial_hz, int gpio, const pio_repeat_t *pattern);
 
 #ifdef __cplusplus
 }

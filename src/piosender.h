@@ -12,8 +12,6 @@ template<class Base, size_t Capacity>
 class PioSender : public Base
 {
 	std::unique_ptr<uint32_t[]> words{new uint32_t[Capacity]};
-	size_t limit = Capacity;
-	PhaseWord bits;
 	uint32_t phase = 0;
 	uint64_t residual = 0;
 	double clock_factor = 1;
@@ -35,6 +33,8 @@ class PioSender : public Base
 	}
 
 protected:
+	size_t limit = Capacity;
+	PhaseWord bits;
 	PioSender() = default;
 	PioSender(const PioSender &) = delete;
 	PioSender &operator=(const PioSender &) = delete;

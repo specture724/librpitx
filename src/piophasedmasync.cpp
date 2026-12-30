@@ -1,4 +1,5 @@
 #include "piophasedmasync.h"
+#include "tx0.h"
 #include "util.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,12 +38,21 @@ piophasedmasync::piophasedmasync(uint64_t TuneFrequency, uint32_t SampleRateIn,
 	// 为 DMA 响应留出时间，分频余数由位计数器逐符号累计。
 	divider_x2 = phase_divider_x2(TuneFrequency, SampleRate);
 	double want_serial = 2 * PIO_RP1_CLOCK_HZ / divider_x2;
-	serialrate = pio_rp1_setup_dvb(&hdl, want_serial, 4);
+	pio_repeat_t pattern = NumbPhase == 4 ? phase_pattern(tunefreq, SampleRate) : pio_repeat_t{};
+	repeating = pattern.steps != 0;
+	if (repeating) want_serial = PIO_RP1_CLOCK_HZ;
+	serialrate = pio_rp1_setup_dvb(&hdl, want_serial, 4, &pattern);
 	if (serialrate != want_serial || !hdl.ok) {
 		fprintf(stderr, "piophasedmasync: PIO phase backend init failed\n");
 		return;
 	}
 
+	if (repeating) {
+		limit = RPITX_TX0_PACKED_BYTES / sizeof(uint32_t);
+		dbg_printf(0, "QPSK: %u steps x %u repeats, %u symbols/s, 8 symbols/word\n",
+			   pattern.steps, pattern.repeats, SampleRate);
+		return;
+	}
 	/* Carrier by phase accumulation: inc = carrier/serial in 0.32 fixed
 	 * point, so the resolution is serial/2^32 and any frequency is exact to
 	 * well under a hertz. A phase step is 2^32/NumbPhase. */
@@ -71,6 +81,14 @@ void piophasedmasync::SetPhaseSamples(int *sample, size_t Size)
 	if (Size && !sample) return fail("missing phase samples");
 
 	for (size_t i = 0; hdl.ok && i < Size; i++) {
+		if (repeating) {
+			// 最高位决定极性，低三位跳转到 I 或 Q，尾部填零时静音。
+			unsigned index = unsigned(sample[i]) & 3;
+			uint32_t word;
+			for (unsigned bit : {index >> 1, 0u, 1u, index & 1})
+				if (bits.push(bit, word)) emit(word, 8000000000ULL / SampleRate);
+			continue;
+		}
 		// 相位数量均为二的幂，32 位无符号乘法自动将相位按整周回绕。
 		uint32_t offset = uint32_t(sample[i]) * phase_step;
 		serial(nco_inc, offset, SampleRate);

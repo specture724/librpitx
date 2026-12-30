@@ -13,6 +13,26 @@ using rp1::Wave;
 
 static void timing()
 {
+	for (unsigned hz : {5000000u, 15000000u}) {
+		auto pattern = phase_pattern(hz, 500000);
+		assert(pattern.steps && pattern.steps <= 12);
+		unsigned ticks = 0;
+		for (unsigned i = 0; i < pattern.steps; ++i)
+			ticks += pattern.delay[i];
+		assert(pattern.delay[pattern.steps-1] >= 6);
+		assert(ticks * pattern.repeats == 400);
+		assert(pattern.steps * pattern.repeats == 4 * hz / 500000);
+		unsigned edge[24] = {};
+		for (unsigned i = 1; i < pattern.steps; ++i)
+			edge[i] = edge[i-1] + pattern.delay[i-1];
+		for (unsigned i = 0; i < pattern.steps; i += 2) {
+			unsigned shift = pattern.steps/4 % 4 == 3 ? 1 : 3;
+			unsigned j = (i + shift * pattern.steps/4) % pattern.steps;
+			assert((edge[j] + ticks - edge[i]) % ticks == ticks * shift / 4);
+		}
+	}
+	assert(!phase_pattern(17000000, 500000).steps);
+	assert(!phase_pattern(15000000, 499999).steps);
 	assert(phase_divider_x2(16666666, 500000) == 6);
 	assert(phase_divider_x2(16666667, 500000) == 5);
 	assert(phase_divider_x2(20000000, 500000) == 5);

@@ -3,6 +3,7 @@
 
 #include "stdint.h"
 #include <cstddef>
+#include <initializer_list>
 #include "piosender.h"
 #include "phasebasesender.h"
 
@@ -37,6 +38,38 @@ inline unsigned phase_divider_x2(uint64_t hz, uint32_t rate)
 	return peak <= limit / 6 ? 6 : peak <= limit / 5 ? 5 : 4;
 }
 
+// 整周期的 QPSK 符号可直接重复一组波形，每次重复都从相同相位开始。
+inline pio_repeat_t phase_pattern(uint64_t hz, uint32_t rate)
+{
+	const unsigned clock = PIO_RP1_CLOCK_HZ;
+	pio_repeat_t p = {};
+	if (rate < 250000 || rate > 1000000 || !hz || hz > clock / 8 || clock % rate || hz % rate) return p;
+	for (unsigned cycles : {1u, 3u}) {
+		if ((clock * cycles) % hz) continue;
+		const unsigned ticks = clock * cycles / hz;
+		if (clock / rate % ticks || ticks % 4 || ticks < 12 * cycles || ticks < 24) continue;
+		unsigned repeat = clock / rate / ticks;
+		if (repeat > 32) continue;
+		p.steps = 4 * cycles;
+		p.repeats = repeat;
+		// 末位包含一次计数器跳转和四个周期的相位选择。
+		const unsigned shift = cycles % 4 == 3 ? cycles : 3 * cycles;
+		const unsigned tail = (ticks + p.steps - 1) / p.steps;
+		unsigned start = 0;
+		for (unsigned i = 1; i <= p.steps; ++i) {
+			unsigned end = i == p.steps ? ticks : ticks * i / p.steps;
+			// 同步移动相隔四分之一波形的两条边，保持 I/Q 等幅正交。
+			if (tail < 6 && (i == p.steps - 1 || i == p.steps - 1 - shift))
+				end -= 6 - tail;
+			if (end <= start || end - start > 16) return {};
+			p.delay[i-1] = end - start;
+			start = end;
+		}
+		return p;
+	}
+	return {};
+}
+
 class piophasedmasync : public rp1::PioSender<phasebasesender, 65536>
 {
 	private:
@@ -47,6 +80,7 @@ class piophasedmasync : public rp1::PioSender<phasebasesender, 65536>
 	double bits_per_symbol;     /* usually fractional */
 	uint32_t nco_inc;           /* carrier increment per serial bit */
 	uint32_t phase_step;        /* 2^32 / NumbPhase */
+	bool repeating = false;
 	public:
 	piophasedmasync(uint64_t TuneFrequency, uint32_t SampleRateIn,
 			int NumberOfPhase, int Channel, uint32_t FifoSize);

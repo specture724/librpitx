@@ -9,13 +9,12 @@
 #include <linux/uaccess.h>
 #include <linux/workqueue.h>
 #include <linux/delay.h>
+#include "../src/tx0.h"
 
 // 单个硬件链中的各段自动交接，避免每次提交都等待中断处理。
 #define SLOT SZ_256K
 #define SLOTS 16
-#define RING (SLOTS * SLOT)
 #define LINKS 4096
-#define CHAIN (LINKS * SLOT)
 
 struct tx0 {
 	struct dma_chan *chan;
@@ -27,6 +26,7 @@ struct tx0 {
 	dma_cookie_t cookie, next;
 	u64 produced, consumed, cleared, chain_end;
 	unsigned int previous;
+	unsigned int slot;
 	unsigned long last;
 	bool draining, active;
 	int error;
@@ -46,7 +46,7 @@ static int submit(struct tx0 *t, dma_cookie_t *cookie)
 	sg_init_table(sg, LINKS);
 	for (i = 0; i < LINKS; ++i) {
 		sg_dma_address(&sg[i]) = t->addr[i % SLOTS];
-		sg_dma_len(&sg[i]) = SLOT;
+		sg_dma_len(&sg[i]) = t->slot;
 	}
 	desc = dmaengine_prep_slave_sg(t->chan, sg, LINKS, DMA_MEM_TO_DEV,
 					DMA_PREP_INTERRUPT | DMA_CTRL_ACK);
@@ -63,7 +63,7 @@ static int start(struct tx0 *t)
 	if (ret)
 		return ret;
 	t->active = true;
-	t->chain_end = CHAIN;
+	t->chain_end = LINKS * t->slot;
 	t->last = jiffies;
 	dma_wmb();
 	dma_async_issue_pending(t->chan);
@@ -84,19 +84,20 @@ static int advance(struct tx0 *t)
 	struct dma_tx_state state = {};
 	enum dma_status status = dmaengine_tx_status(t->chan, t->cookie, &state);
 	unsigned int pos, delta;
+	const unsigned int chain = LINKS * t->slot, ring = SLOTS * t->slot;
 
 	if (status == DMA_COMPLETE && t->next) {
 		t->cookie = t->next;
 		t->next = 0;
-		t->chain_end += CHAIN;
+		t->chain_end += chain;
 		status = dmaengine_tx_status(t->chan, t->cookie, &state);
 	}
-	if (status != DMA_IN_PROGRESS || state.residue > CHAIN)
+	if (status != DMA_IN_PROGRESS || state.residue > chain)
 		return -EIO;
 	// RP1 通过当前源地址报告进度。相同缓冲区地址重复出现时只取环内位置。
-	pos = (CHAIN - state.residue) % RING;
-	delta = (pos + RING - t->previous) % RING;
-	if (time_after(jiffies, t->last + msecs_to_jiffies(200)))
+	pos = (chain - state.residue) % ring;
+	delta = (pos + ring - t->previous) % ring;
+	if (time_after(jiffies, t->last + msecs_to_jiffies(t->slot == SLOT ? 200 : 100)))
 		return -ETIMEDOUT;
 	if (delta) {
 		t->last = jiffies;
@@ -110,12 +111,12 @@ static int advance(struct tx0 *t)
 		return 0;
 	}
 	// 已经传完的区域先清零，输入中断时不会重复发送旧内容。
-	while (t->cleared + SLOT <= t->consumed) {
-		memset(t->buf[t->cleared / SLOT % SLOTS], 0, SLOT);
-		t->cleared += SLOT;
+	while (t->cleared + t->slot <= t->consumed) {
+		memset(t->buf[t->cleared / t->slot % SLOTS], 0, t->slot);
+		t->cleared += t->slot;
 	}
 	// 提前排队，传输时长不受单条描述符链的长度限制。
-	if (!t->next && t->consumed + RING >= t->chain_end) {
+	if (!t->next && t->consumed + ring >= t->chain_end) {
 		int ret = submit(t, &t->next);
 		if (ret)
 			return ret;
@@ -140,6 +141,22 @@ static void monitor(struct work_struct *job)
 	wake_up_all(&t->wait);
 }
 
+static long tx_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct tx0 *t = file->private_data;
+	int ret = 0;
+
+	if (cmd != RPITX_TX0_PACKED)
+		return -ENOTTY;
+	mutex_lock(&t->lock);
+	if (t->produced || t->draining)
+		ret = -EBUSY;
+	else
+		t->slot = RPITX_TX0_PACKED_BYTES;
+	mutex_unlock(&t->lock);
+	return ret;
+}
+
 static ssize_t tx_write(struct file *file, const char __user *data,
 			size_t len, loff_t *off)
 {
@@ -150,23 +167,23 @@ static ssize_t tx_write(struct file *file, const char __user *data,
 		return -EINVAL;
 	for (;;) {
 		mutex_lock(&t->lock);
-		if (t->draining || t->error || t->produced - t->cleared < RING - SLOT)
+		if (t->draining || t->error || t->produced - t->cleared < (SLOTS - 1) * t->slot)
 			break;
 		mutex_unlock(&t->lock);
 		ret = wait_event_interruptible_timeout(t->wait, READ_ONCE(t->error) ||
-			READ_ONCE(t->produced) - READ_ONCE(t->cleared) < RING - SLOT, HZ);
+			READ_ONCE(t->produced) - READ_ONCE(t->cleared) < (SLOTS - 1) * t->slot, HZ);
 		if (ret <= 0)
 			return ret ? ret : -ETIMEDOUT;
 	}
 	ret = t->error;
-	if (!ret && (t->draining || t->produced % SLOT))
+	if (!ret && (len > t->slot || t->draining || t->produced % t->slot))
 		ret = -EINVAL;
-	if (!ret && copy_from_user(t->buf[t->produced / SLOT % SLOTS], data, len))
+	if (!ret && copy_from_user(t->buf[t->produced / t->slot % SLOTS], data, len))
 		ret = -EFAULT;
 	if (!ret) {
 		dma_wmb();
 		t->produced += len;
-		if (!t->active && t->produced >= 4 * SLOT)
+		if (!t->active && t->produced >= 4 * t->slot)
 			ret = t->error = start(t);
 	}
 	mutex_unlock(&t->lock);
@@ -246,6 +263,7 @@ static int tx_open(struct inode *inode, struct file *file)
 		}
 		memset(t->buf[i], 0, SLOT);
 	}
+	t->slot = SLOT;
 	mutex_init(&t->lock);
 	INIT_DELAYED_WORK(&t->monitor, monitor);
 	init_waitqueue_head(&t->wait);
@@ -272,7 +290,7 @@ static int tx_release(struct inode *inode, struct file *file)
 
 static const struct file_operations tx_ops = {
 	.owner = THIS_MODULE, .open = tx_open, .release = tx_release,
-	.write = tx_write, .fsync = tx_drain,
+	.write = tx_write, .fsync = tx_drain, .unlocked_ioctl = tx_ioctl,
 };
 
 static struct miscdevice tx_dev = {

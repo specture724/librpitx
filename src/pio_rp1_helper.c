@@ -1,4 +1,5 @@
 #include "pio_rp1_helper.h"
+#include "tx0.h"
 #include <errno.h>
 #include <string.h>
 #include <stdio.h>
@@ -38,8 +39,9 @@ double pio_rp1_setup_phase(pio_rp1_t *h, double serial_hz, int gpio)
 	(void)serial_hz; (void)gpio;
 	return pio_rp1_setup(h);
 }
-double pio_rp1_setup_dvb(pio_rp1_t *h, double serial_hz, int gpio)
+double pio_rp1_setup_dvb(pio_rp1_t *h, double serial_hz, int gpio, const pio_repeat_t *pattern)
 {
+	(void)pattern;
 	return pio_rp1_setup_phase(h, serial_hz, gpio);
 }
 #else
@@ -450,8 +452,12 @@ int pio_rp1_close(pio_rp1_t *h)
  * instruction program: `out pins, 1` with autopull at 32 bits shifts one bit
  * per cycle straight from the DMA stream.
  */
-static double setup_serial(pio_rp1_t *h, double serial_hz, int gpio, int dvb)
+static double setup_serial(pio_rp1_t *h, double serial_hz, int gpio, const pio_repeat_t *pattern)
 {
+	const bool dvb = pattern != NULL;
+	const bool repeat = dvb && pattern->steps;
+	if (repeat && ((pattern->steps != 4 && pattern->steps != 12) ||
+		       !pattern->repeats || pattern->repeats > 32)) return -1;
 	h->stream = -1;
 	if (gpio < 0 || gpio >= 32 || !isfinite(serial_hz) || serial_hz <= 0)
 		return -1;
@@ -464,14 +470,48 @@ static double setup_serial(pio_rp1_t *h, double serial_hz, int gpio, int dvb)
 		return -1;
 	}
 
-	uint16_t prog[1];
-	prog[0] = pio_encode_out(pio_pins, 1);
-
 	struct rp1_pio_add_program_args ap;
 	memset(&ap, 0, sizeof(ap));
-	ap.num_instrs = 1;
 	ap.origin = RP1_PIO_ORIGIN_ANY;
-	memcpy(ap.instrs, prog, sizeof(prog));
+	unsigned entry = 0;
+	if (repeat) {
+		// OUT PC 按绝对地址跳转。零填充只输出低电平。
+		ap.origin = 0;
+		unsigned n = 8;
+		for (unsigned q = 0; q < 2; ++q) {
+			unsigned retry = n++;
+			ap.instrs[retry] = pio_encode_jmp(n) | pio_encode_delay(3);
+			ap.instrs[2+q] = pio_encode_jmp(n);
+			unsigned ticks = 0;
+			bool inverted = false;
+			for (unsigned i = 1; i <= pattern->steps; ++i) {
+				ticks += pattern->delay[i-1];
+				if (i < pattern->steps && (i & 1) != q) continue;
+				// 两条路径均用五个周期完成计数和跳转。
+				if (i == pattern->steps) ticks -= 5;
+				if (!ticks || ticks > 32) {
+					pio_rp1_close(h);
+					return -1;
+				}
+				ap.instrs[n++] = (inverted ? pio_encode_mov_not(pio_pins, pio_x) :
+						pio_encode_mov(pio_pins, pio_x)) | pio_encode_delay(ticks-1);
+				inverted = !inverted;
+				ticks = 0;
+			}
+			ap.instrs[n++] = pio_encode_jmp_y_dec(retry);
+			entry = n;
+			ap.instrs[n++] = pio_encode_out(pio_x, 1);
+			ap.instrs[n++] = pio_encode_set(pio_y, pattern->repeats-1);
+			ap.instrs[n++] = pio_encode_out(pio_pc, 3);
+		}
+		ap.instrs[0] = pio_encode_mov(pio_pins, pio_null) | pio_encode_delay(31);
+		ap.instrs[1] = pio_encode_jmp(entry) | pio_encode_delay(31);
+		for (unsigned i = 4; i < 8; ++i) ap.instrs[i] = pio_encode_jmp(0);
+		ap.num_instrs = n;
+	} else {
+		ap.instrs[0] = pio_encode_out(pio_pins, 1);
+		ap.num_instrs = 1;
+	}
 	int r = ioctl(h->fd, PIO_IOC_ADD_PROGRAM, &ap);
 	if (r < 0) {
 		perror("pio_rp1 ADD_PROGRAM (phase)");
@@ -505,11 +545,9 @@ static double setup_serial(pio_rp1_t *h, double serial_hz, int gpio, int dvb)
 	/* MSB first so a left rotation of the word advances the phase */
 	sm_config_set_out_shift(&c, false, true, 32);
 	sm_config_set_clkdiv_int_frac(&c, div_int, div_frac);
-	/* One instruction program: without an explicit wrap onto itself the SM
-	 * would run past it, stop consuming, and the DMA would time out. */
-	sm_config_set_wrap(&c, (uint)r, (uint)r);
+	sm_config_set_wrap(&c, r, r + ap.num_instrs - 1);
 
-	struct rp1_pio_sm_init_args si = { .sm = 0, .initial_pc = (uint16_t)r,
+	struct rp1_pio_sm_init_args si = { .sm = 0, .initial_pc = (uint16_t)(r + entry),
 					   .config = c };
 	if (ioctl(h->fd, PIO_IOC_SM_INIT, &si) < 0) {
 		perror("pio_rp1 SM_INIT");
@@ -527,6 +565,11 @@ static double setup_serial(pio_rp1_t *h, double serial_hz, int gpio, int dvb)
 		h->stream = open("/dev/rpitx-tx0", O_WRONLY | O_CLOEXEC);
 		if (h->stream < 0) {
 			perror("DVB: /dev/rpitx-tx0");
+			pio_rp1_close(h);
+			return -1;
+		}
+		if (repeat && ioctl(h->stream, RPITX_TX0_PACKED)) {
+			perror("DVB: reload the matching rpitx_tx0 module");
 			pio_rp1_close(h);
 			return -1;
 		}
@@ -548,11 +591,11 @@ static double setup_serial(pio_rp1_t *h, double serial_hz, int gpio, int dvb)
 
 double pio_rp1_setup_phase(pio_rp1_t *h, double serial_hz, int gpio)
 {
-	return setup_serial(h, serial_hz, gpio, 0);
+	return setup_serial(h, serial_hz, gpio, NULL);
 }
 
-double pio_rp1_setup_dvb(pio_rp1_t *h, double serial_hz, int gpio)
+double pio_rp1_setup_dvb(pio_rp1_t *h, double serial_hz, int gpio, const pio_repeat_t *pattern)
 {
-	return setup_serial(h, serial_hz, gpio, 1);
+	return setup_serial(h, serial_hz, gpio, pattern);
 }
 #endif
