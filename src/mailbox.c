@@ -128,7 +128,8 @@ unsigned mem_alloc(int file_desc, unsigned size, unsigned align, unsigned flags)
    p[i++] = 0x00000000; // end tag
    p[0] = i*sizeof *p; // actual size
 
-   mbox_property(file_desc, p);
+   if (mbox_property(file_desc, p) < 0 || p[1] != 0x80000000 || p[4] != 0x80000004)
+      return 0;
    return p[5];
 }
 
@@ -166,7 +167,8 @@ unsigned mem_lock(int file_desc, unsigned handle)
    p[i++] = 0x00000000; // end tag
    p[0] = i*sizeof *p; // actual size
 
-   mbox_property(file_desc, p);
+   if (mbox_property(file_desc, p) < 0 || p[1] != 0x80000000 || p[4] != 0x80000004)
+      return 0;
    return p[5];
 }
 

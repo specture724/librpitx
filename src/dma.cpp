@@ -68,24 +68,31 @@ dma::dma(int Channel,uint32_t CBSize,uint32_t UserMemSize) // Fixme! Need to che
     mbox.handle = mbox_open();
 	if (mbox.handle < 0)
 	{
-		dbg_printf(1,"Failed to open mailbox\n");
-		
+		perror("librpitx: mailbox");
+		exit(1);
 	}
 	cbsize=CBSize;
 	usermemsize=UserMemSize;
 
 	GetRpiInfo(); // Fill mem_flag and dram_phys_base
 
-    uint32_t MemoryRequired=CBSize*sizeof(dma_cb_t)+UserMemSize*sizeof(uint32_t);
-    int NumPages=(MemoryRequired/PAGE_SIZE)+1;
-    dbg_printf(1,"%d Size NUM PAGES %d PAGE_SIZE %d\n",MemoryRequired,NumPages,PAGE_SIZE);
-	mbox.mem_ref = mem_alloc(mbox.handle, NumPages* PAGE_SIZE, PAGE_SIZE, mem_flag);
-	/* TODO: How do we know that succeeded? */
-	//dbg_printf(1,"mem_ref %x\n", mbox.mem_ref);
-	mbox.bus_addr = mem_lock(mbox.handle, mbox.mem_ref);
-	//dbg_printf(1,"bus_addr = %x\n", mbox.bus_addr);
-	mbox.virt_addr = (uint8_t *)mapmem(BUS_TO_PHYS(mbox.bus_addr), NumPages* PAGE_SIZE);
-	//dbg_printf(1,"virt_addr %p\n", mbox.virt_addr);
+	const uint64_t bytes = uint64_t(CBSize)*sizeof(dma_cb_t) + uint64_t(UserMemSize)*sizeof(uint32_t);
+	if (!bytes || bytes > UINT32_MAX - PAGE_SIZE) {
+		fprintf(stderr, "librpitx: invalid DMA buffer size\n");
+		exit(1);
+	}
+	NumPages = bytes / PAGE_SIZE + 1;
+	const unsigned size = unsigned(NumPages) * PAGE_SIZE;
+	mbox.mem_ref = mem_alloc(mbox.handle, size, PAGE_SIZE, mem_flag);
+	mbox.bus_addr = mbox.mem_ref ? mem_lock(mbox.handle, mbox.mem_ref) : 0;
+	mbox.virt_addr = mbox.bus_addr ? (uint8_t *)mapmem_checked(BUS_TO_PHYS(mbox.bus_addr), size) : nullptr;
+	if (!mbox.virt_addr) {
+		if (mbox.bus_addr) mem_unlock(mbox.handle, mbox.mem_ref);
+		if (mbox.mem_ref) mem_free(mbox.handle, mbox.mem_ref);
+		mbox_close(mbox.handle);
+		fprintf(stderr, "librpitx: cannot allocate %u DMA bytes\n", size);
+		exit(1);
+	}
 	virtbase = (uint8_t *)((uint32_t *)mbox.virt_addr);
 	//dbg_printf(1,"virtbase %p\n", virtbase);
     cbarray = (dma_cb_t *)virtbase; // We place DMA Control Blocks (CB) at beginning of virtual memory
@@ -116,11 +123,11 @@ void dma::GetRpiInfo()
 
 dma::~dma()
 {
-		stop();
-		
-		mem_unlock(mbox.handle, mbox.mem_ref);
-		
-		mem_free(mbox.handle, mbox.mem_ref);
+	stop();
+	unmapmem(mbox.virt_addr, unsigned(NumPages) * PAGE_SIZE);
+	mem_unlock(mbox.handle, mbox.mem_ref);
+	mem_free(mbox.handle, mbox.mem_ref);
+	mbox_close(mbox.handle);
 }
 
 uint32_t dma::mem_virt_to_phys(volatile void *virt)
