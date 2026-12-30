@@ -13,6 +13,8 @@ class ookbasesender
 {
 	public:
 	virtual ~ookbasesender() {}
+	virtual bool ok() const { return true; }
+	virtual int stop() { return 0; }
 	virtual void SetSymbols(unsigned char *Symbols, uint32_t Size) = 0;
 };
 
@@ -28,6 +30,8 @@ class ooktimingbasesender
 	} SampleOOKTiming;
 
 	virtual ~ooktimingbasesender() {}
+	virtual bool ok() const { return true; }
+	virtual int stop() { return 0; }
 	virtual void SendMessage(SampleOOKTiming *TabSymbols, size_t Size) = 0;
 };
 

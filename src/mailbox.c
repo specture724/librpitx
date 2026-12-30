@@ -44,13 +44,21 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 void *mapmem(uint64_t base, unsigned size)
 {
+   void *mem = mapmem_checked(base, size);
+   if (!mem)
+      exit(-1);
+   return mem;
+}
+
+void *mapmem_checked(uint64_t base, unsigned size)
+{
    int mem_fd;
    uint64_t offset = base % PAGE_SIZE;
    base = base - offset;
    /* open /dev/mem */
    if ((mem_fd = open("/dev/mem", O_RDWR|O_SYNC) ) < 0) {
       dbg_printf(0,"can't open /dev/mem\nThis program should be run as root. Try prefixing command with: sudo\n");
-      exit (-1);
+      return NULL;
    }
    void *mem = mmap(
       0,
@@ -64,7 +72,8 @@ void *mapmem(uint64_t base, unsigned size)
 #endif
    if (mem == MAP_FAILED) {
       dbg_printf(1,"mmap error %p\n", mem);
-      exit (-1);
+      close(mem_fd);
+      return NULL;
    }
    close(mem_fd);
    return (char *)mem + offset;

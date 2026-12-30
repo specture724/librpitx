@@ -12,6 +12,7 @@ class phasebasesender
 {
 	public:
 	virtual ~phasebasesender() {}
+	virtual bool ok() const { return true; }
 	virtual void SetPhaseSamples(int *sample, size_t Size) = 0;
 	virtual int stop() { return 0; }
 };

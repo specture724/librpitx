@@ -15,6 +15,7 @@ class fskbasesender
 {
 	public:
 	virtual ~fskbasesender() {}
+	virtual bool ok() const { return true; }
 	virtual void Setppm(double ppm) = 0;
 	virtual void SetSymbols(unsigned char *Symbols, uint32_t Size) = 0;
 	/* Re-centre after a ppm correction (pift8 does this). */

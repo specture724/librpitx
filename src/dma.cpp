@@ -38,7 +38,7 @@ dma::dma(int Channel,uint32_t CBSize,uint32_t UserMemSize) // Fixme! Need to che
 	// peripheral base points at the RP1 (0x1F00000000) and every register
 	// write below would land on an unrelated RP1 register. Refuse to run
 	// instead of poking the RP1 at random.
-	if (host_is_rp1())
+	if (dma_reg.pi_is_rp1 || host_is_rp1() || !dma_reg.gpioreg)
 	{
 		fprintf(stderr,
 			"librpitx: this mode uses the BCM2835 DMA path, which does not\n"

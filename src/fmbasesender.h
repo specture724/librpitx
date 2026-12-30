@@ -11,6 +11,7 @@ class fmbasesender
 {
 	public:
 	virtual ~fmbasesender() {}
+	virtual bool ok() const { return true; }
 	virtual void SetFrequencySample(uint32_t Index, float Frequency) = 0;
 	virtual void SetFrequencySamples(float *sample, size_t Size) = 0;
 

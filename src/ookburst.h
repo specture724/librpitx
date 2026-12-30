@@ -18,6 +18,7 @@ class ookburst:public ookbasesender,public bufferdma,public clkgpio,public pwmgp
 	public:
 	ookburst(uint64_t TuneFrequency,float SymbolRate,int Channel,uint32_t FifoSize, size_t upsample=1,float RatioRamp=0.0);
 	~ookburst();
+	int stop() override { return dma::stop(); }
 	void SetDmaAlgo();
 	
 	void SetSymbols(unsigned char *Symbols,uint32_t Size);
@@ -31,6 +32,8 @@ class ookbursttiming:public ooktimingbasesender,public ookburst
 	public:
 	ookbursttiming(uint64_t TuneFrequency,size_t MaxMessageDuration);
 	~ookbursttiming();
+	bool ok() const override { return ookburst::ok(); }
+	int stop() override { return ookburst::stop(); }
 	void SendMessage(SampleOOKTiming *TabSymbols,size_t Size);
 };
 

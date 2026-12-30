@@ -17,6 +17,7 @@ class amdmasync:public ambasesender,public bufferdma,public clkgpio,public pwmgp
 	public:
 	amdmasync(uint64_t TuneFrequency,uint32_t SR,int Channel,uint32_t FifoSize);
 	~amdmasync();
+	int stop() override { return dma::stop(); }
 	void SetDmaAlgo();
 		
 	void SetAmSample(uint32_t Index,float Amplitude);

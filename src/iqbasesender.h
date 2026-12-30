@@ -11,6 +11,7 @@ class iqbasesender
 {
 	public:
 	virtual ~iqbasesender() {}
+	virtual bool ok() const { return true; }
 	virtual void Setppm(double ppm) = 0;
 	virtual void SetIQSample(uint32_t Index, std::complex<float> sample,
 				 int Harmonic) = 0;
